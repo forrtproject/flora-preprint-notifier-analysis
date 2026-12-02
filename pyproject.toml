@@ -1,0 +1,22 @@
+[project]
+name = "flora-preprint-notifier-analysis"
+version = "0.1.0"
+description = "Reproducible data extraction and prespecified statistical analysis for the FLoRA-Notify cluster-randomised trial"
+requires-python = ">=3.11"
+dependencies = [
+    "boto3>=1.34",
+    "lxml>=5.0",
+    "python-dateutil>=2.9",
+    "python-dotenv>=1.0",
+    "rapidfuzz>=3.0",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

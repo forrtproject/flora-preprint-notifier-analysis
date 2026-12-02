@@ -1,0 +1,38 @@
+{
+  "trial_name": "FLoRA-Notify",
+  "protocol_reference": "FLoRA-Notify protocol - final.md",
+  "dates": {
+    "first_verified_send_date": "2026-03-06",
+    "last_verified_send_date": "2026-09-07",
+    "formal_closeout_date": "2026-09-17",
+    "followup_cutoff_utc": "2027-03-07T23:59:59Z",
+    "followup_pull_date": "2027-03-08",
+    "cutoff_rule": "Protocol §3.3: 6 months after last email send (2026-09-07), end of day UTC; follow-up data downloaded 2027-03-08."
+  },
+  "eligibility_and_targets": {
+    "keep_all_randomised_across_date_edges": true,
+    "target_rule": "email_pipeline_none_cited",
+    "sent_email_authoritative_for_treated": true,
+    "exclude_post_validation_rejected_both_arms": true,
+    "exclude_self_replication_only_both_arms": true,
+    "deduplicate_base_osf_id": true,
+    "postprint_date_rule": "earliest_public_online_date",
+    "withdrawn_baseline_with_public_sibling": "include_latest_public_sibling",
+    "vor_inaccessible_primary": "missing_na",
+    "vor_inaccessible_sensitivity": "updated_preprint_fallback"
+  },
+  "statistical_analysis": {
+    "primary_vcov": "clubSandwich_CR2",
+    "primary_df": "Satterthwaite",
+    "sanity_check_vcov": "sandwich_vcovCL_HC1",
+    "sparse_server_min_n": 10,
+    "sparse_server_collapse_zero_variation": true,
+    "sparse_server_label": "other",
+    "missing_outcome_primary": "complete_case_with_arm_missingness_and_manski_bounds",
+    "bounce_sensitivity_primary": "all_recipients_bounced",
+    "bounce_sensitivity_secondary": "any_recipient_bounced",
+    "contamination_graph_reference": "end_of_trial",
+    "survey_denominator_primary": "emailed_preprints",
+    "survey_denominator_secondary": "emailed_recipients"
+  }
+}

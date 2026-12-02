@@ -1,0 +1,10 @@
+services:
+  grobid:
+    image: grobid/grobid:0.8.2.1-full
+    ports:
+      - "8070:8070"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8070/api/isalive"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
