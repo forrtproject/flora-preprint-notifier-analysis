@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -70,11 +71,12 @@ TEI_NS = {"tei": "http://www.tei-c.org/ns/1.0"}
 
 
 def _session(mailto: str, osf_token: str = "") -> requests.Session:
+    """Create a public HTTP session (never attaches OSF Authorization to non-OSF hosts)."""
     s = requests.Session()
     ua = f"FLoRA-Notify-Analysis/0.1 (mailto:{mailto})" if mailto else "FLoRA-Notify-Analysis/0.1"
     s.headers.update({"User-Agent": ua})
-    if osf_token:
-        s.headers.update({"Authorization": f"Bearer {osf_token}"})
+    # Store optional OSF token privately on the session instance so it is ONLY sent to api.osf.io
+    s._osf_token = osf_token.strip()  # type: ignore[attr-defined]
     return s
 
 
@@ -89,11 +91,15 @@ def _get_json_with_retry(
 ) -> Tuple[int, Optional[Dict[str, Any]], str]:
     last_err = ""
     for attempt in range(1, max_attempts + 1):
+        req_headers = dict(headers or {})
+        osf_tok = getattr(session, "_osf_token", "")
+        if osf_tok and "api.osf.io" in url and "Authorization" not in req_headers:
+            req_headers["Authorization"] = f"Bearer {osf_tok}"
         try:
-            resp = session.get(url, params=params, headers=headers, timeout=timeout)
-            # If an expired/invalid OSF token is configured, fall back cleanly to unauthenticated public API
-            if resp.status_code == 401 and "api.osf.io" in url and "Authorization" in session.headers:
-                session.headers.pop("Authorization", None)
+            resp = session.get(url, params=params, headers=req_headers, timeout=timeout)
+            # If an expired/invalid OSF token is configured, drop it and retry unauthenticated
+            if resp.status_code == 401 and "api.osf.io" in url and osf_tok:
+                session._osf_token = ""  # type: ignore[attr-defined]
                 continue
             if resp.status_code in (200, 404, 410):
                 try:
@@ -212,6 +218,11 @@ def fetch_crossref_vor_candidates(
             out["linked_doi_record"] = {
                 "doi": normalize_doi(msg.get("DOI") or linked_doi),
                 "title": " ".join((msg.get("title") or [""])[0].split()) if isinstance(msg.get("title"), list) and msg.get("title") else "",
+                "authors_short": "; ".join(
+                    f"{a.get('family', '')}".strip()
+                    for a in (msg.get("author") or [])[:4]
+                    if isinstance(a, Mapping) and a.get("family")
+                ),
                 "type": str(msg.get("type") or ""),
                 "container_title": (msg.get("container-title") or [""])[0] if isinstance(msg.get("container-title"), list) and msg.get("container-title") else "",
                 "earliest_public_date": earliest.isoformat() if earliest else "",
@@ -242,16 +253,35 @@ def fetch_crossref_vor_candidates(
             cand_doi = normalize_doi(msg.get("DOI"))
             if not cand_doi or cand_doi == baseline_preprint_doi or "osf.io/" in cand_doi:
                 continue
+            # Filter out journal supplemental material companion DOIs (.supp)
+            if cand_doi.endswith(".supp") or "/supp" in cand_doi:
+                continue
             cand_title = " ".join((msg.get("title") or [""])[0].split()) if isinstance(msg.get("title"), list) and msg.get("title") else ""
-            sim = float(fuzz.token_set_ratio(norm_title, cand_title.lower())) if cand_title else 0.0
-            if sim < 80.0:
+            if cand_title.lower().startswith("supplemental material for "):
+                continue
+            norm_cand = cand_title.lower()
+            sim_set = float(fuzz.token_set_ratio(norm_title, norm_cand)) if cand_title else 0.0
+            sim_sort = float(fuzz.token_sort_ratio(norm_title, norm_cand)) if cand_title else 0.0
+            # Guard against short 2-word book chapters inflating token_set_ratio to 100
+            len_ratio = (len(norm_cand) / max(1, len(norm_title))) if norm_title else 0.0
+            if not (sim_sort >= 72.0 or (sim_set >= 85.0 and len_ratio >= 0.55)):
                 continue
             earliest, field = earliest_crossref_public_date(msg)
+            # Filter out unrelated historical book chapters published before 2022 unless near-exact title
+            if earliest is not None and earliest.year < 2022 and sim_sort < 90.0:
+                continue
+            authors_short = "; ".join(
+                f"{a.get('family', '')}".strip()
+                for a in (msg.get("author") or [])[:4]
+                if isinstance(a, Mapping) and a.get("family")
+            )
             out["search_candidates"].append(
                 {
                     "doi": cand_doi,
                     "title": cand_title,
-                    "title_similarity": round(sim, 1),
+                    "title_similarity": round(sim_sort, 1),
+                    "title_token_set_similarity": round(sim_set, 1),
+                    "authors_short": authors_short,
                     "type": str(msg.get("type") or ""),
                     "container_title": (msg.get("container-title") or [""])[0] if isinstance(msg.get("container-title"), list) and msg.get("container-title") else "",
                     "earliest_public_date": earliest.isoformat() if earliest else "",
@@ -371,30 +401,35 @@ def stage_metadata(
     cutoff_utc: dt.datetime,
     mailto: str,
     osf_token: str,
+    workers: int = 4,
 ) -> None:
     cache_dir = out_dir / "cache" / "metadata"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    session = _session(mailto=mailto, osf_token=osf_token)
 
-    review_rows: List[Dict[str, Any]] = []
-    for idx, row in enumerate(eligible_rows, start=1):
+    def _process_one(row: Mapping[str, str]) -> Tuple[Mapping[str, str], Dict[str, Any]]:
         oid = row["osf_id"]
         base_id = row["base_osf_id"]
         cache_path = cache_dir / f"{oid}.json"
-        if cache_path.exists():
-            payload = json.loads(cache_path.read_text(encoding="utf-8"))
-        else:
-            osf_meta = fetch_osf_preprint_history(session, base_id, oid)
+        payload = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else None
+        need_osf = payload is None or not bool((payload.get("osf") or {}).get("osf_check_ok"))
+        need_cr = payload is None or not bool((payload.get("crossref") or {}).get("crossref_check_ok"))
+        if need_osf or need_cr:
+            sess = _session(mailto=mailto, osf_token=osf_token)
+            osf_meta = fetch_osf_preprint_history(sess, base_id, oid) if need_osf else payload["osf"]
             linked_doi = normalize_doi(row.get("baseline_pub_doi"))
             for v in reversed(osf_meta.get("versions") or []):
                 if v.get("linked_doi") and "osf.io/" not in v["linked_doi"]:
                     linked_doi = v["linked_doi"]
                     break
-            cr_meta = fetch_crossref_vor_candidates(
-                session,
-                linked_doi=linked_doi,
-                title=row.get("title", ""),
-                baseline_preprint_doi=normalize_doi(row.get("baseline_preprint_doi")),
+            cr_meta = (
+                fetch_crossref_vor_candidates(
+                    sess,
+                    linked_doi=linked_doi,
+                    title=row.get("title", ""),
+                    baseline_preprint_doi=normalize_doi(row.get("baseline_preprint_doi")),
+                )
+                if need_cr
+                else payload["crossref"]
             )
             payload = {
                 "osf_id": oid,
@@ -405,7 +440,29 @@ def stage_metadata(
                 "crossref": cr_meta,
             }
             cache_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-            time.sleep(0.12)
+        return row, payload
+
+    results_by_id: Dict[str, Tuple[Mapping[str, str], Dict[str, Any]]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = {pool.submit(_process_one, row): row["osf_id"] for row in eligible_rows}
+        done = 0
+        for fut in as_completed(futs):
+            row, payload = fut.result()
+            results_by_id[row["osf_id"]] = (row, payload)
+            done += 1
+            if done % 25 == 0 or done == len(eligible_rows):
+                print(f"  [metadata] Processed {done}/{len(eligible_rows)} preprints")
+
+    review_rows: List[Dict[str, Any]] = []
+    for row in eligible_rows:
+        oid = row["osf_id"]
+        base_id = row["base_osf_id"]
+        _, payload = results_by_id[oid]
+        base_surnames = {
+            s.strip().lower()
+            for s in str(row.get("baseline_author_surnames") or "").split(";")
+            if s.strip()
+        }
 
         cr = payload["crossref"]
         linked_rec = cr.get("linked_doi_record")
@@ -413,8 +470,17 @@ def stage_metadata(
         if linked_rec:
             candidates.append(("osf_linked_doi", linked_rec))
         for c in cr.get("search_candidates") or []:
-            if not linked_rec or c["doi"] != linked_rec["doi"]:
-                candidates.append(("crossref_title_search", c))
+            if linked_rec and c["doi"] == linked_rec["doi"]:
+                continue
+            cand_surnames = {
+                s.strip().lower()
+                for s in str(c.get("authors_short") or "").split(";")
+                if s.strip()
+            }
+            # When baseline author surnames are known, require >=1 surname overlap OR >=92% title match
+            if base_surnames and cand_surnames and not (base_surnames & cand_surnames) and float(c.get("title_similarity") or 0) < 92.0:
+                continue
+            candidates.append(("crossref_title_search", c))
 
         for source, cand in candidates:
             # Deliberately OMIT arm and cluster_id for blinded verification!
@@ -427,6 +493,7 @@ def stage_metadata(
                     "candidate_source": source,
                     "candidate_doi": cand.get("doi", ""),
                     "candidate_title": cand.get("title", ""),
+                    "candidate_authors": cand.get("authors_short", ""),
                     "title_similarity": cand.get("title_similarity", 100.0 if source == "osf_linked_doi" else ""),
                     "container_title": cand.get("container_title", ""),
                     "earliest_public_date": cand.get("earliest_public_date", ""),
@@ -436,17 +503,16 @@ def stage_metadata(
                     "reviewer_notes": "",
                 }
             )
-        if idx % 25 == 0 or idx == len(eligible_rows):
-            print(f"  [metadata] Processed {idx}/{len(eligible_rows)} preprints")
 
     review_path = out_dir / "manual_review_vor_blinded.csv"
-    if not review_path.exists():
+    existing_rev = _load_csv(review_path) if review_path.exists() else []
+    if not existing_rev:
         _write_csv(
             review_path,
             [
                 "osf_id", "base_osf_id", "baseline_date_created", "baseline_title",
-                "candidate_source", "candidate_doi", "candidate_title", "title_similarity",
-                "container_title", "earliest_public_date", "earliest_date_field",
+                "candidate_source", "candidate_doi", "candidate_title", "candidate_authors",
+                "title_similarity", "container_title", "earliest_public_date", "earliest_date_field",
                 "reviewer_decision", "reviewer_earliest_date_override", "reviewer_notes",
             ],
             review_rows,
@@ -660,8 +726,11 @@ def stage_extract(
     ref_rows: List[Dict[str, Any]] = []
     fallback_ref_rows: List[Dict[str, Any]] = []
 
+    extracted_cache_dir = out_dir / "cache" / "extracted_refs"
+    extracted_cache_dir.mkdir(parents=True, exist_ok=True)
+
     try:
-        for row in eligible_rows:
+        for idx, row in enumerate(eligible_rows, start=1):
             oid = row["osf_id"]
             base_id = row["base_osf_id"]
             baseline_refs_n = int(row.get("total_references") or 0)
@@ -721,18 +790,33 @@ def stage_extract(
             fb_status = ""
             fb_refs: List[Dict[str, Any]] = []
 
+            ref_cache_file = extracted_cache_dir / f"{oid}__{probe.followup_status}.json"
             if probe.followup_status == "version_of_record":
-                ok, method, refs, doc_hash = _try_extract_vor_references(
-                    session=session,
-                    osf_id=oid,
-                    vor_doi=vor_doi,
-                    manual_pdfs_dir=manual_pdfs_dir,
-                    work_dir=work_dir,
-                    grobid_url=grobid_url,
-                    grobid_alive=grobid_alive,
-                    mailto=mailto,
-                    augmenter=augmenter,
-                )
+                if ref_cache_file.exists():
+                    cached_ex = json.loads(ref_cache_file.read_text(encoding="utf-8"))
+                    ok, method, refs, doc_hash = (
+                        bool(cached_ex.get("ok")),
+                        str(cached_ex.get("method") or ""),
+                        list(cached_ex.get("refs") or []),
+                        str(cached_ex.get("doc_hash") or ""),
+                    )
+                else:
+                    ok, method, refs, doc_hash = _try_extract_vor_references(
+                        session=session,
+                        osf_id=oid,
+                        vor_doi=vor_doi,
+                        manual_pdfs_dir=manual_pdfs_dir,
+                        work_dir=work_dir,
+                        grobid_url=grobid_url,
+                        grobid_alive=grobid_alive,
+                        mailto=mailto,
+                        augmenter=augmenter,
+                    )
+                    if ok:
+                        ref_cache_file.write_text(
+                            json.dumps({"ok": ok, "method": method, "doc_hash": doc_hash, "refs": refs}) + "\n",
+                            encoding="utf-8",
+                        )
                 vor_parse_ok = ok and bibliography_completeness_ok(
                     baseline_ref_count=baseline_refs_n, followup_ref_count=len(refs)
                 )
@@ -755,20 +839,36 @@ def stage_extract(
                         fb_status = "updated_preprint_parse_failed"
 
             elif probe.followup_status == "updated_preprint" and probe.selected_osf_id in versions_by_id:
-                ok, refs, doc_hash = _try_extract_osf_version_references(
-                    session=session,
-                    osf_version=versions_by_id[probe.selected_osf_id],
-                    work_dir=work_dir,
-                    grobid_url=grobid_url,
-                    grobid_alive=grobid_alive,
-                    augmenter=augmenter,
-                )
+                if ref_cache_file.exists():
+                    cached_ex = json.loads(ref_cache_file.read_text(encoding="utf-8"))
+                    ok, refs, doc_hash = (
+                        bool(cached_ex.get("ok")),
+                        list(cached_ex.get("refs") or []),
+                        str(cached_ex.get("doc_hash") or ""),
+                    )
+                else:
+                    ok, refs, doc_hash = _try_extract_osf_version_references(
+                        session=session,
+                        osf_version=versions_by_id[probe.selected_osf_id],
+                        work_dir=work_dir,
+                        grobid_url=grobid_url,
+                        grobid_alive=grobid_alive,
+                        augmenter=augmenter,
+                    )
+                    if ok:
+                        ref_cache_file.write_text(
+                            json.dumps({"ok": ok, "doc_hash": doc_hash, "refs": refs}) + "\n",
+                            encoding="utf-8",
+                        )
                 upd_parse_ok = ok and bibliography_completeness_ok(
                     baseline_ref_count=baseline_refs_n, followup_ref_count=len(refs)
                 )
                 retrieval_method = "osf_grobid" if upd_parse_ok else ("grobid_unavailable" if not grobid_alive else "osf_parse_failed")
                 if upd_parse_ok:
                     selected_refs = refs
+
+            if idx % 10 == 0 or idx == len(eligible_rows):
+                print(f"  [extract] Processed {idx}/{len(eligible_rows)} preprints (refs so far={len(ref_rows)})")
 
             final = classify_followup_document(
                 baseline_osf_id=oid,
@@ -913,6 +1013,7 @@ def main() -> None:
     parser.add_argument("--sample-ids-file", type=Path, default=None, help="Optional newline-delimited osf_id list")
     parser.add_argument("--require-reviewed", action="store_true", help="Fail if any blinded VoR review row is blank")
     parser.add_argument("--skip-doi-augment", action="store_true", help="Skip Crossref/OpenAlex DOI augmentation (debug only)")
+    parser.add_argument("--workers", type=int, default=4, help="Concurrent workers for metadata stage (polite pool)")
     args = parser.parse_args()
 
     if args.env_file.exists():
@@ -940,6 +1041,7 @@ def main() -> None:
             cutoff_utc=cutoff_utc,
             mailto=mailto,
             osf_token=osf_token,
+            workers=args.workers,
         )
     elif args.stage == "extract":
         stage_extract(

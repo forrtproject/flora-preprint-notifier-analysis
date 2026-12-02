@@ -125,23 +125,34 @@ def parse_iso_datetime(value: Any) -> Optional[dt.datetime]:
     return parsed.astimezone(dt.timezone.utc)
 
 
-def parse_crossref_date_parts(date_obj: Any) -> Optional[dt.date]:
-    """Parse a Crossref date object ``{'date-parts': [[YYYY, M, D]]}``."""
+def parse_crossref_date_parts_with_precision(date_obj: Any) -> Tuple[Optional[dt.date], int]:
+    """Parse a Crossref date object and return ``(date, precision)`` where precision is 3=day, 2=month, 1=year."""
     if not isinstance(date_obj, Mapping):
-        return None
+        return None, 0
     parts_list = date_obj.get("date-parts")
     if not isinstance(parts_list, list) or not parts_list:
-        return None
+        return None, 0
     parts = parts_list[0]
     if not isinstance(parts, list) or not parts or not parts[0]:
-        return None
+        return None, 0
     try:
         year = int(parts[0])
-        month = int(parts[1]) if len(parts) >= 2 and parts[1] else 1
-        day = int(parts[2]) if len(parts) >= 3 and parts[2] else 1
-        return dt.date(year, max(1, min(12, month)), max(1, min(28, day)) if month == 2 and day > 28 else max(1, min(31, day)))
+        if len(parts) >= 3 and parts[1] and parts[2]:
+            month = max(1, min(12, int(parts[1])))
+            day = max(1, min(28 if month == 2 else 31, int(parts[2])))
+            return dt.date(year, month, day), 3
+        if len(parts) >= 2 and parts[1]:
+            month = max(1, min(12, int(parts[1])))
+            return dt.date(year, month, 1), 2
+        return dt.date(year, 1, 1), 1
     except (TypeError, ValueError):
-        return None
+        return None, 0
+
+
+def parse_crossref_date_parts(date_obj: Any) -> Optional[dt.date]:
+    """Parse a Crossref date object ``{'date-parts': [[YYYY, M, D]]}``."""
+    parsed, _ = parse_crossref_date_parts_with_precision(date_obj)
+    return parsed
 
 
 def earliest_crossref_public_date(work: Mapping[str, Any]) -> Tuple[Optional[dt.date], str]:
@@ -150,21 +161,42 @@ def earliest_crossref_public_date(work: Mapping[str, Any]) -> Tuple[Optional[dt.
     Implements Decision 5a: when online-first and journal issue dates differ, the
     earliest public/online availability date governs both postprint screening and
     follow-up cutoff eligibility.
+
+    Avoids the year-only/month-only padding trap (e.g. ``published: [[2026]]`` padded to
+    ``2026-01-01`` falsely beating a real day-precision date like ``2026-06-18`` in the
+    same year, which would wrongly flag a 2026 publication as a postprint).
     """
-    candidates: list[tuple[dt.date, str]] = []
+    candidates: list[tuple[dt.date, int, str]] = []
     for field in ("published-online", "published", "issued", "published-print", "created"):
         raw = work.get(field)
-        parsed = parse_crossref_date_parts(raw)
+        parsed, prec = parse_crossref_date_parts_with_precision(raw)
         if parsed is None and isinstance(raw, Mapping) and raw.get("date-time"):
             dt_val = parse_iso_datetime(raw.get("date-time"))
             if dt_val is not None:
-                parsed = dt_val.date()
+                parsed, prec = dt_val.date(), 3
         if parsed is not None:
-            candidates.append((parsed, field))
+            candidates.append((parsed, prec, field))
     if not candidates:
         return None, ""
-    candidates.sort(key=lambda item: item[0])
-    return candidates[0]
+
+    # Prefer full day-precision dates unless a coarser date is strictly an earlier year/month
+    day_cands = [c for c in candidates if c[1] == 3]
+    if day_cands:
+        earliest_day = min(day_cands, key=lambda c: c[0])
+        # Check if a coarser date is strictly earlier (earlier year for year-only, earlier year-month for month-only)
+        earlier_coarse = [
+            c
+            for c in candidates
+            if (c[1] == 1 and c[0].year < earliest_day[0].year)
+            or (c[1] == 2 and (c[0].year, c[0].month) < (earliest_day[0].year, earliest_day[0].month))
+        ]
+        if earlier_coarse:
+            best = min(earlier_coarse, key=lambda c: (c[0], -c[1]))
+            return best[0], f"{best[2]}_coarse"
+        return earliest_day[0], earliest_day[2]
+
+    best = min(candidates, key=lambda c: (c[0], -c[1]))
+    return best[0], best[2]
 
 
 def normalize_outcome_label(value: Any) -> str:

@@ -23,6 +23,15 @@ def test_earliest_crossref_public_date_prefers_online_first():
     assert day == dt.date(2026, 2, 14)
     assert field == "published-online"
 
+    # Year-only [2026] must NOT pad to 2026-01-01 and beat a real day-precision date in 2026!
+    work_year_only = {
+        "published": {"date-parts": [[2026]]},
+        "created": {"date-parts": [[2026, 6, 18]]},
+    }
+    day2, field2 = earliest_crossref_public_date(work_year_only)
+    assert day2 == dt.date(2026, 6, 18)
+    assert field2 == "created"
+
 
 def test_postprint_excluded_when_online_first_precedes_baseline():
     dec = classify_followup_document(

@@ -348,6 +348,13 @@ def main() -> None:
         has_any_label = any(bool(tp.outcome_label) for tp in res.pairs)
         s3_key = s3_tei_keys.get(oid, "")
 
+        tei_authors_list = tei.get("authors") if isinstance(tei.get("authors"), list) else []
+        surnames_clean = []
+        for au in tei_authors_list[:8]:
+            parts = str(au or "").strip().split()
+            if parts:
+                surnames_clean.append(parts[-1])
+
         cohort_row = {
             "osf_id": oid,
             "base_osf_id": base_id,
@@ -366,6 +373,7 @@ def main() -> None:
             "baseline_preprint_doi": normalize_doi(links.get("preprint_doi")),
             "osf_html_url": str(links.get("html") or f"https://osf.io/{base_id}/"),
             "title": " ".join(str(p.get("title") or tei.get("title") or "").split()),
+            "baseline_author_surnames": "; ".join(surnames_clean),
             "contactable_email_count": int(a.get("contactable_email_count") or 0),
             "total_references": len(refs),
             "team_size": contam.team_size,

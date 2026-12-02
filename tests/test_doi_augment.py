@@ -56,4 +56,10 @@ def test_tei_vs_raw_conflict_prefers_unambiguous_raw_and_scores_candidates(tmp_p
     )
     assert doi2 == "10.1037/0022-3514.94.4.718"
     assert src2 == "multi_method_parsed"
+
+    # Crossref publisher-deposited DOIs bypass Handle API validation
+    aug.doi_resolves = lambda d: (_ for _ in ()).throw(AssertionError("should not call doi_resolves"))  # type: ignore[method-assign]
+    doi3, src3 = aug.resolve_reference({"doi": "10.1037/h0054651", "doi_source": "crossref_deposit"})
+    assert doi3 == "10.1037/h0054651"
+    assert src3 == "crossref_deposit"
     aug.close()

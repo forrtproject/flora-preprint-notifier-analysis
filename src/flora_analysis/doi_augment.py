@@ -434,6 +434,11 @@ class LocalDoiAugmenter:
     def resolve_reference(self, ref: Mapping[str, Any]) -> Tuple[str, str]:
         """Return ``(resolved_doi, doi_source)`` for one parsed reference dict."""
         tei_doi = normalize_doi(ref.get("doi"))
+        doi_src_in = str(ref.get("doi_source") or "").strip()
+        # Publisher-deposited Crossref reference DOIs come straight from Crossref's registry
+        if tei_doi and doi_src_in == "crossref_deposit":
+            return tei_doi, "crossref_deposit"
+
         raw_citation = str(ref.get("raw_citation") or "").strip()
         raw_dois = extract_raw_dois(raw_citation)
 
@@ -484,7 +489,7 @@ class LocalDoiAugmenter:
         return "", ""
 
     def augment_references(
-        self, refs: List[Dict[str, Any]], *, max_workers: int = 4
+        self, refs: List[Dict[str, Any]], *, max_workers: int = 8
     ) -> List[Dict[str, Any]]:
         """Resolve and augment DOIs in-place (returning a new list) for a document's reference list."""
         out = [dict(r) for r in refs]

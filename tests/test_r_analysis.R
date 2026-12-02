@@ -209,6 +209,21 @@ mlo <- res |> filter(analysis == "sensitivity_manski_lower_bound")
 mhi <- res |> filter(analysis == "sensitivity_manski_upper_bound")
 stopifnot(mlo$rd_pp <= p$rd_pp && p$rd_pp <= mhi$rd_pp)
 
+# Verify --blind-dry-run mode + all-blank reviewer_decision in drop review CSV
+if (length(drop_review_rows) > 0) {
+  blank_drops <- bind_rows(drop_review_rows) |> mutate(reviewer_decision = "")
+  readr::write_csv(blank_drops, file.path(fu_dir, "manual_review_drops_blinded.csv"))
+}
+blind_out <- file.path(tmp_root, "results_blind")
+blind_cmd <- sprintf(
+  "Rscript scripts/03_analyse.R --baseline-dir %s --followup-dir %s --out-dir %s --blind-dry-run",
+  shQuote(base_dir), shQuote(fu_dir), shQuote(blind_out)
+)
+blind_status <- system(blind_cmd)
+stopifnot(blind_status == 0L)
+blind_md <- paste(readLines(file.path(blind_out, "analysis_summary.md")), collapse = "\n")
+stopifnot(grepl("BLINDED DRY RUN", blind_md, fixed = TRUE))
+
 # Verify pre-lock validation rejects a post-cutoff follow-up date!
 bad_docs <- bind_rows(doc_rows)
 bad_docs$selected_public_date[which(bad_docs$followup_status == "version_of_record")[1]] <- "2027-03-08"

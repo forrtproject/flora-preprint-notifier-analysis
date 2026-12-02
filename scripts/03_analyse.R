@@ -38,12 +38,16 @@ parse_args <- function(args) {
     followup_dir = "data/followup",
     out_dir = "results",
     bounce_csv = "",
-    qualtrics_csv = ""
+    qualtrics_csv = "",
+    blind_dry_run = FALSE
   )
   i <- 1L
   while (i <= length(args)) {
     flag <- args[[i]]
-    if (flag %in% c("--config", "--baseline-dir", "--followup-dir", "--out-dir", "--bounce-csv", "--qualtrics-csv")) {
+    if (flag == "--blind-dry-run") {
+      opts$blind_dry_run <- TRUE
+      i <- i + 1L
+    } else if (flag %in% c("--config", "--baseline-dir", "--followup-dir", "--out-dir", "--bounce-csv", "--qualtrics-csv")) {
       if (i == length(args)) stop("Missing value for ", flag)
       key <- gsub("-", "_", sub("^--", "", flag))
       opts[[key]] <- args[[i + 1L]]
@@ -61,7 +65,7 @@ as_bool <- function(x) {
 }
 
 norm_doi <- function(x) {
-  s <- tolower(trimws(as.character(replace_na(x, ""))))
+  s <- tolower(trimws(replace_na(as.character(x), "")))
   s <- sub("^https?://(dx\\.)?doi\\.org/", "", s)
   s <- sub("^doi:", "", s)
   s <- sub("[.,;\\s]+$", "", s)
@@ -139,7 +143,7 @@ derive_outcomes <- function(cohort_elig, baseline_pairs, followup_docs, followup
     drop_reviews |>
       mutate(
         original_doi = norm_doi(original_doi),
-        reviewer_decision = tolower(trimws(as.character(replace_na(reviewer_decision, ""))))
+        reviewer_decision = tolower(trimws(replace_na(as.character(reviewer_decision), "")))
       ) |>
       select(osf_id, original_doi, drop_review_decision = reviewer_decision) |>
       distinct(osf_id, original_doi, .keep_all = TRUE)
@@ -179,7 +183,7 @@ derive_outcomes <- function(cohort_elig, baseline_pairs, followup_docs, followup
     group_by(osf_id, original_doi) |>
     summarise(
       n_linked_replications = n_distinct(replication_doi),
-      any_failed_replication = any(tolower(replace_na(outcome_label, "")) == "failed"),
+      any_failed_replication = any(tolower(replace_na(as.character(outcome_label), "")) == "failed"),
       any_rep_cited_primary = any(rep_found_primary),
       any_rep_cited_fallback = any(rep_found_fallback),
       .groups = "drop"
@@ -223,7 +227,6 @@ derive_outcomes <- function(cohort_elig, baseline_pairs, followup_docs, followup
         TRUE ~ TRUE
       ),
       original_improved = case_when(
-        isTRUE(replication_added) | isTRUE(original_dropped) ~ TRUE,
         !is.na(replication_added) & replication_added ~ TRUE,
         !is.na(original_dropped) & original_dropped ~ TRUE,
         !is.na(replication_added) & !is.na(original_dropped) & !replication_added & !original_dropped ~ FALSE,
@@ -355,7 +358,17 @@ compute_cluster_icc <- function(df, outcome_col = "improved") {
   ms <- summary(fit_aov)[[1]][["Mean Sq"]]
   msb <- ms[1]
   msw <- ms[2]
-  icc <- max(0, (msb - msw) / (msb + (n0 - 1) * msw))
+  denom <- msb + (n0 - 1) * msw
+  if (is.na(msb) || is.na(msw) || is.na(denom) || denom <= 0) {
+    return(list(
+      n_clusters = k,
+      mean_cluster_size = mean(ni),
+      max_cluster_size = max(ni),
+      icc = NA_real_,
+      deff = NA_real_
+    ))
+  }
+  icc <- max(0, (msb - msw) / denom)
   mean_m <- mean(ni)
   deff <- 1 + (mean_m - 1) * icc
   list(
@@ -372,6 +385,10 @@ fit_marginal_logit <- function(df, outcome_col = "improved", extra_rhs = NULL,
                                min_server_n = 10L, other_label = "other") {
   vcov_mode <- match.arg(vcov_mode)
   dat <- df |> filter(!is.na(.data[[outcome_col]]))
+  if (!is.null(extra_rhs) && nzchar(extra_rhs)) {
+    extra_vars <- all.vars(as.formula(paste("~", extra_rhs)))
+    dat <- dat |> filter(complete.cases(across(all_of(extra_vars))))
+  }
   n_events <- sum(dat[[outcome_col]] == 1, na.rm = TRUE)
   n_non_events <- sum(dat[[outcome_col]] == 0, na.rm = TRUE)
   arm_events <- dat |> group_by(treatment) |> summarise(e = sum(.data[[outcome_col]] == 1), ne = sum(.data[[outcome_col]] == 0), .groups = "drop")
@@ -484,14 +501,38 @@ fit_marginal_logit <- function(df, outcome_col = "improved", extra_rhs = NULL,
   )
 }
 
-fit_cr2_linear_secondary <- function(df, outcome_col, label, min_server_n = 10L) {
+fit_cr2_linear_secondary <- function(df, outcome_col, label, min_server_n = 10L, other_label = "other") {
   dat <- df |> filter(!is.na(.data[[outcome_col]]))
-  if (nrow(dat) < 10) return(tibble(analysis = label, estimate = NA_real_, se = NA_real_, conf_lo = NA_real_, conf_hi = NA_real_, df = NA_real_, p_value = NA_real_))
-  dat <- dat |> mutate(y_num = as.numeric(.data[[outcome_col]]), srv = factor(server_collapsed))
+  if (nrow(dat) < 10 || n_distinct(dat$treatment) < 2) {
+    return(tibble(
+      analysis = label, n = nrow(dat), n_clusters = n_distinct(dat$cluster_id),
+      mean_control = mean(as.numeric(dat[[outcome_col]][dat$treatment == 0]), na.rm = TRUE),
+      mean_treatment = mean(as.numeric(dat[[outcome_col]][dat$treatment == 1]), na.rm = TRUE),
+      estimate = NA_real_, se = NA_real_, conf_lo = NA_real_, conf_hi = NA_real_, df = NA_real_, p_value = NA_real_
+    ))
+  }
+  srv_counts <- dat |>
+    mutate(srv_raw = tolower(trimws(as.character(provider_id)))) |>
+    count(srv_raw, name = "n_srv") |>
+    mutate(srv_new = if_else(n_srv < min_server_n, other_label, srv_raw))
+  srv_lookup <- setNames(srv_counts$srv_new, srv_counts$srv_raw)
+  dat <- dat |>
+    mutate(
+      y_num = as.numeric(.data[[outcome_col]]),
+      srv = factor(unname(srv_lookup[tolower(trimws(as.character(provider_id)))]))
+    )
   fml <- if (nlevels(dat$srv) >= 2) y_num ~ treatment + srv else y_num ~ treatment
   fit <- lm(fml, data = dat)
-  V <- clubSandwich::vcovCR(fit, cluster = dat$cluster_id, type = "CR2")
-  ct <- clubSandwich::coef_test(fit, vcov = V, test = "Satterthwaite")
+  V <- tryCatch(clubSandwich::vcovCR(fit, cluster = dat$cluster_id, type = "CR2"), error = function(e) NULL)
+  ct <- if (!is.null(V)) tryCatch(clubSandwich::coef_test(fit, vcov = V, test = "Satterthwaite"), error = function(e) NULL) else NULL
+  if (is.null(ct) || !("treatment" %in% rownames(ct))) {
+    return(tibble(
+      analysis = label, n = nrow(dat), n_clusters = n_distinct(dat$cluster_id),
+      mean_control = mean(dat$y_num[dat$treatment == 0]),
+      mean_treatment = mean(dat$y_num[dat$treatment == 1]),
+      estimate = coef(fit)[["treatment"]], se = NA_real_, conf_lo = NA_real_, conf_hi = NA_real_, df = NA_real_, p_value = NA_real_
+    ))
+  }
   row <- ct["treatment", ]
   crit <- qt(0.975, df = row$df_Satt)
   tibble(
@@ -511,7 +552,8 @@ fit_cr2_linear_secondary <- function(df, outcome_col, label, min_server_n = 10L)
 
 fit_interaction_check <- function(df, mod_col, label, min_server_n = 10L, other_label = "other") {
   dat <- df |> filter(!is.na(improved), !is.na(.data[[mod_col]]))
-  if (nrow(dat) < 20 || n_distinct(dat[[mod_col]]) < 2) {
+  if (nrow(dat) < 20 || n_distinct(dat$treatment) < 2 || n_distinct(dat[[mod_col]]) < 2 ||
+      sum(dat$improved == 1) < 2 || sum(dat$improved == 0) < 2) {
     return(tibble(interaction = label, term = NA_character_, log_or = NA_real_, se = NA_real_, df = NA_real_, p_value = NA_real_))
   }
   dat <- dat |>
@@ -519,6 +561,16 @@ fit_interaction_check <- function(df, mod_col, label, min_server_n = 10L, other_
       mod_var = as.factor(.data[[mod_col]]),
       server_adj = collapse_servers(dat, outcome_col = "improved", min_n = min_server_n, other_label = other_label)
     )
+  if (mod_col == "server_collapsed" && nlevels(dat$server_adj) < 2) {
+    return(tibble(interaction = label, term = NA_character_, log_or = NA_real_, se = NA_real_, df = NA_real_, p_value = NA_real_))
+  }
+  int_var <- if (mod_col == "server_collapsed") dat$server_adj else dat$mod_var
+  cell_check <- tibble(treatment = dat$treatment, grp = int_var, y = dat$improved) |>
+    group_by(treatment, grp) |>
+    summarise(e = sum(y == 1), ne = sum(y == 0), .groups = "drop")
+  if (nrow(cell_check) < 2L * nlevels(int_var) || any(cell_check$e == 0) || any(cell_check$ne == 0)) {
+    return(tibble(interaction = label, term = "SEPARATION_OR_ZERO_CELL", log_or = NA_real_, se = NA_real_, df = NA_real_, p_value = NA_real_))
+  }
   fml <- if (mod_col == "server_collapsed") {
     improved ~ treatment * server_adj
   } else if (nlevels(dat$server_adj) >= 2) {
@@ -527,6 +579,9 @@ fit_interaction_check <- function(df, mod_col, label, min_server_n = 10L, other_
     improved ~ treatment * mod_var
   }
   fit <- suppressWarnings(glm(fml, data = dat, family = binomial()))
+  if (!isTRUE(fit$converged)) {
+    return(tibble(interaction = label, term = "SEPARATION_OR_SINGULAR", log_or = NA_real_, se = NA_real_, df = NA_real_, p_value = NA_real_))
+  }
   V <- tryCatch(clubSandwich::vcovCR(fit, cluster = dat$cluster_id, type = "CR2"), error = function(e) NULL)
   if (is.null(V)) {
     return(tibble(interaction = label, term = "SEPARATION_OR_SINGULAR", log_or = NA_real_, se = NA_real_, df = NA_real_, p_value = NA_real_))
@@ -684,7 +739,7 @@ apply_baseline_adjudications <- function(cohort_all, baseline_pairs, adj_tbl) {
   }
   adj <- adj_tbl |>
     mutate(
-      decision = tolower(trimws(as.character(replace_na(reviewer_decision, "")))),
+      decision = tolower(trimws(replace_na(as.character(reviewer_decision), ""))),
       original_doi = norm_doi(original_doi),
       replication_doi = norm_doi(replication_doi)
     ) |>
@@ -718,7 +773,7 @@ apply_baseline_adjudications <- function(cohort_all, baseline_pairs, adj_tbl) {
     summarise(
       new_target_count = n_distinct(original_doi),
       new_rep_count = n(),
-      new_has_failed = any(tolower(replace_na(outcome_label, "")) == "failed"),
+      new_has_failed = any(tolower(replace_na(as.character(outcome_label), "")) == "failed"),
       .groups = "drop"
     )
 
@@ -769,7 +824,7 @@ main <- function() {
   # Apply blinded baseline adjudications (unlinked self-replications & pending citation validations)
   base_adj_path <- file.path(opts$baseline_dir, "manual_review_baseline_blinded.csv")
   if (file.exists(base_adj_path)) {
-    base_adj_tbl <- readr::read_csv(base_adj_path, show_col_types = FALSE)
+    base_adj_tbl <- readr::read_csv(base_adj_path, col_types = readr::cols(.default = readr::col_character()), show_col_types = FALSE)
     adj_res <- apply_baseline_adjudications(cohort_all, baseline_pairs, base_adj_tbl)
     cohort_all <- adj_res$cohort_all
     baseline_pairs <- adj_res$baseline_pairs
@@ -779,7 +834,7 @@ main <- function() {
   screening_ledger <- if (file.exists(screening_path)) readr::read_csv(screening_path, show_col_types = FALSE) else NULL
 
   drop_path <- file.path(opts$followup_dir, "manual_review_drops_blinded.csv")
-  drop_reviews <- if (file.exists(drop_path)) readr::read_csv(drop_path, show_col_types = FALSE) else NULL
+  drop_reviews <- if (file.exists(drop_path)) readr::read_csv(drop_path, col_types = readr::cols(.default = readr::col_character()), show_col_types = FALSE) else NULL
 
   fb_path <- file.path(opts$followup_dir, "followup_fallback_references.csv")
   fallback_refs <- if (file.exists(fb_path)) readr::read_csv(fb_path, show_col_types = FALSE) else NULL
@@ -813,6 +868,30 @@ main <- function() {
       all_recipients_bounced = as_bool(all_recipients_bounced),
       any_recipient_bounced = as_bool(any_recipient_bounced)
     )
+
+  if (isTRUE(opts$blind_dry_run)) {
+    # Permute arm labels at the cluster level AND mask arm-identifying delivery fields so
+    # pre-endpoint dry-runs never unblind interim effects in any output file.
+    set.seed(20270307)
+    cl_tbl <- analysis_df |> distinct(cluster_id, arm)
+    cl_tbl$arm_perm <- sample(cl_tbl$arm)
+    perm_map <- setNames(cl_tbl$arm_perm, cl_tbl$cluster_id)
+    osf_arm_map <- setNames(unname(perm_map[analysis_df$cluster_id]), analysis_df$osf_id)
+    analysis_df <- analysis_df |>
+      mutate(
+        arm = unname(perm_map[cluster_id]),
+        treatment = as.integer(arm == "treatment"),
+        email_archive_verified = (arm == "treatment"),
+        email_recipient_count = if_else(arm == "treatment", 1L, 0L),
+        all_recipients_bounced = FALSE,
+        any_recipient_bounced = FALSE
+      )
+    target_outcomes <- target_outcomes |>
+      mutate(arm = unname(osf_arm_map[osf_id]))
+    cohort_all <- cohort_all |>
+      mutate(arm = if_else(cluster_id %in% names(perm_map), unname(perm_map[cluster_id]), arm))
+    cat("[03_analyse.R] BLINDED DRY RUN ACTIVE: cluster-level arms randomly permuted & delivery flags masked (seed=20270307)\n")
+  }
 
   consort_tbl <- build_consort_table(cohort_all, analysis_df, screening_ledger)
 
@@ -894,8 +973,8 @@ main <- function() {
 
   # 5. Continuous/count secondary outcomes (§11.4)
   secondary_linear <- bind_rows(
-    fit_cr2_linear_secondary(primary_df, "n_targets_improved", "secondary_count_targets_improved", min_n),
-    fit_cr2_linear_secondary(primary_df, "prop_targets_improved", "secondary_proportion_targets_improved", min_n)
+    fit_cr2_linear_secondary(primary_df, "n_targets_improved", "secondary_count_targets_improved", min_n, other_lbl),
+    fit_cr2_linear_secondary(primary_df, "prop_targets_improved", "secondary_proportion_targets_improved", min_n, other_lbl)
   )
 
   # 6. Prespecified heterogeneity / interaction models (§14.3)
@@ -973,8 +1052,14 @@ main <- function() {
     ifelse(is.na(est), "NA", sprintf(paste0("%.", digits, "f [%.", digits, "f, %.", digits, "f]"), est, lo, hi))
   }
   p_row <- res_primary[1, ]
+  blind_banner <- if (isTRUE(opts$blind_dry_run)) {
+    c("> **BLINDED DRY RUN — CLUSTER ARM LABELS RANDOMLY PERMUTED.** Do not interpret arm contrasts.", "")
+  } else {
+    character(0)
+  }
   summary_lines <- c(
     "# FLoRA-Notify Prespecified Analysis Summary",
+    blind_banner,
     paste0("*Generated: `", format(Sys.time(), tz = "UTC", usetz = TRUE), "`*"),
     paste0("*R version: `", R.version.string, "` · `clubSandwich` ", packageVersion("clubSandwich"),
            " · `marginaleffects` ", packageVersion("marginaleffects"),

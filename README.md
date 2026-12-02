@@ -19,7 +19,7 @@ Reproducible data extraction and prespecified statistical analysis for the **FLo
 2. **`scripts/04_export_gmail_bounces.py`** *(optional, run now, read-only)* — Joins Gmail DSN bounces and `prod_email_suppression` in memory and writes PII-free per-preprint bounce/unsubscribe flags to `data/baseline/email_delivery_flags.csv`.
 3. **`scripts/02_extract_followup.py`** *(run on 8 March 2027)* — Three resumable local stages with zero writes to production:
    - `--stage metadata`: freezes OSF version/withdrawal history and Crossref VoR candidates as of cutoff, writing `data/followup/manual_review_vor_blinded.csv` (arm hidden).
-   - `--stage extract --require-reviewed`: selects follow-up documents per the version hierarchy, extracts references via local GROBID/Unpaywall/Crossref/manual PDFs, and writes `followup_documents.csv` + `followup_references.csv`.
+   - `--stage extract --require-reviewed`: selects follow-up documents per the version hierarchy, extracts references via local GROBID `0.8.2.1-full` (`docker compose up -d`), Unpaywall OA PDFs, manual PDFs, or Crossref reference deposits, and augments missing DOIs per Protocol §7.1 using a strictly local SQLite cache (`data/followup/cache/api_cache.sqlite`). Writes `followup_documents.csv` + `followup_references.csv`.
    - `--stage build-drop-review`: writes `data/followup/manual_review_drops_blinded.csv` (arm hidden) to verify every apparent dropped original against unresolved citations.
 4. **`scripts/03_analyse.R`** *(run after blinded reviews lock)* — Enforces hard pre-lock validation checks, derives outcomes and CONSORT counts, and outputs primary, secondary, interaction, exploratory, and sensitivity results to `results/`.
 
