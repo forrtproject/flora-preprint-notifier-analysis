@@ -945,6 +945,13 @@ main <- function() {
     min_server_n = min_n, other_label = other_lbl
   )
 
+  # Reference lists deposited at Crossref did not go through GROBID as the baseline did (§11.2 "same pipeline")
+  res_no_deposit <- fit_marginal_logit(
+    primary_df |> filter(!retrieval_method %in% "crossref_reference_deposit"),
+    "improved", vcov_mode = "CR2", label = "sensitivity_exclude_crossref_deposited_references",
+    min_server_n = min_n, other_label = other_lbl
+  )
+
   # Worst-case Manski bounds for missing outcomes (Decision 6b)
   manski_lo_df <- fu_elig |>
     mutate(improved_lo = case_when(
@@ -967,7 +974,7 @@ main <- function() {
 
   primary_and_sens <- bind_rows(
     res_primary, res_hc1, res_covadj, res_repl_only, res_orig_drop,
-    res_no_all_bounce, res_no_any_bounce, res_no_contam, res_vor_fb,
+    res_no_all_bounce, res_no_any_bounce, res_no_contam, res_vor_fb, res_no_deposit,
     res_manski_lo, res_manski_hi
   )
 

@@ -2,27 +2,19 @@
 """Follow-up data harvest and reference extraction for FLoRA-Notify (run on 8 March 2027).
 
 Cutoff date is frozen in ``config/analysis_config.json`` (2027-03-07T23:59:59Z, Protocol §3.3).
+Every stage is resumable and local: no writes to production tables, no email.
 
-Three resumable, strictly local stages (zero writes to production DynamoDB/S3, zero email):
-  1. ``--stage metadata``
-       - Queries OSF API for all public versions & withdrawal status of each eligible preprint.
-       - Checks linked publication DOI on OSF via Crossref, and queries Crossref by title.
-       - Writes raw cached JSON under ``<out-dir>/cache/metadata/`` and generates a **blinded**
-         (no arm / cluster columns) VoR & postprint review sheet:
-         ``<out-dir>/manual_review_vor_blinded.csv``.
-  2. ``--stage extract``
-       - Reads confirmed decisions from ``manual_review_vor_blinded.csv``.
-       - Applies the locked version hierarchy (postprint exclusion -> withdrawal exclusion ->
-         confirmed VoR -> updated OSF preprint -> confirmed unchanged).
-       - Extracts references from confirmed VoRs (manual PDF -> Unpaywall OA PDF -> Crossref
-         deposited references) or updated OSF preprints (PDF/DOCX -> GROBID TEI), then runs
-         local-cache Protocol §7.1 DOI augmentation (Crossref + OpenAlex + Handle API).
-       - Writes ``<out-dir>/followup_documents.csv`` and ``<out-dir>/followup_references.csv``
-         (plus ``followup_fallback_references.csv`` for VoR-inaccessible sensitivity).
-  3. ``--stage build-drop-review``
-       - Identifies every frozen baseline target original that appears absent in a parsed follow-up
-         bibliography, screens it against unresolved raw citations, and writes a **blinded**
-         adjudication sheet: ``<out-dir>/manual_review_drops_blinded.csv``.
+  1. ``metadata``  OSF versions and withdrawal status; candidate published versions from the DOI
+                   linked on OSF, Crossref title and title+author search, and OpenAlex records that
+                   merge preprint and article. Writes the blinded ``manual_review_vor_blinded.csv``.
+  2. ``fetch``     Downloads the PDF each confirmed decision calls for: the published version, or
+                   the updated OSF version. A PDF counts as the published version only if its first
+                   pages show it; doubtful copies go to ``manual_review_vor_pdf_blinded.csv``.
+  3. ``grobid``    Parses all downloaded PDFs (GitHub Actions through my_grobid, or a local server).
+  4. ``extract``   Reads references from TEI, falling back to the list deposited in Crossref for
+                   published versions without a usable PDF, then augments DOIs (Protocol §7.1).
+                   Writes ``followup_documents.csv`` and ``followup_references.csv``.
+  5. ``build-drop-review``  Blinded sheet of baseline originals that seem absent at follow-up.
 """
 from __future__ import annotations
 
@@ -33,17 +25,19 @@ import hashlib
 import json
 import os
 import random
-import subprocess
+import re
+import shutil
 import sys
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
-from rapidfuzz import fuzz
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -57,6 +51,13 @@ from flora_analysis.common import (  # noqa: E402
     parse_iso_datetime,
 )
 from flora_analysis.doi_augment import LocalDoiAugmenter  # noqa: E402
+from flora_analysis import fulltext  # noqa: E402
+from flora_analysis.vor_matching import (  # noqa: E402
+    VOR_TYPES,
+    assess_candidate,
+    drop_redundant,
+    is_possible_vor_doi,
+)
 from flora_analysis.followup_logic import (  # noqa: E402
     bibliography_completeness_ok,
     classify_followup_document,
@@ -66,7 +67,6 @@ from flora_analysis.followup_logic import (  # noqa: E402
 DEFAULT_NOTIFIER_ENV = REPO_ROOT.parent / "flora_preprint_notifier" / ".env"
 OSF_API_BASE = "https://api.osf.io/v2"
 CROSSREF_API_BASE = "https://api.crossref.org/works"
-UNPAYWALL_API_BASE = "https://api.unpaywall.org/v2"
 TEI_NS = {"tei": "http://www.tei-c.org/ns/1.0"}
 
 
@@ -119,16 +119,6 @@ def _get_json_with_retry(
     return 0, None, last_err
 
 
-def _grobid_is_alive(grobid_url: str) -> bool:
-    if not grobid_url:
-        return False
-    try:
-        resp = requests.get(grobid_url.rstrip("/") + "/api/isalive", timeout=6)
-        return resp.status_code == 200 and "true" in resp.text.lower()
-    except requests.RequestException:
-        return False
-
-
 def _extract_osf_version_record(node: Mapping[str, Any]) -> Dict[str, Any]:
     attrs = node.get("attributes") or {}
     links = node.get("links") or {}
@@ -178,7 +168,7 @@ def fetch_osf_preprint_history(session: requests.Session, base_osf_id: str, osf_
     root_rec = _extract_osf_version_record(data["data"])
     versions_by_id: Dict[str, Dict[str, Any]] = {root_rec["osf_id"]: root_rec}
 
-    v_status, v_data, _ = _get_json_with_retry(
+    v_status, v_data, v_err = _get_json_with_retry(
         session,
         f"{OSF_API_BASE}/preprints/{base_osf_id}/versions/",
         params={"page[size]": 50},
@@ -189,107 +179,134 @@ def fetch_osf_preprint_history(session: requests.Session, base_osf_id: str, osf_
             if rec["osf_id"]:
                 versions_by_id[rec["osf_id"]] = rec
 
+    else:
+        # Without the version list an update could be missed and coded as "unchanged"
+        out["error"] = f"OSF version list: {v_err or v_status}"
+        return out
+
     out["osf_check_ok"] = True
     out["versions"] = sorted(versions_by_id.values(), key=lambda x: x.get("date_created") or "")
     out["whole_preprint_withdrawn"] = bool(out["versions"]) and all(v.get("is_withdrawn") for v in out["versions"])
     return out
 
 
-def fetch_crossref_vor_candidates(
+CANDIDATE_SCHEMA = 2  # bump when the cached candidate record changes
+
+
+def _first(value: Any) -> str:
+    return " ".join(str(value[0]).split()) if isinstance(value, list) and value else ""
+
+
+def _surnames(work: Mapping[str, Any]) -> List[str]:
+    return [str(x.get("family") or x.get("name") or "") for x in work.get("author") or [] if isinstance(x, Mapping)]
+
+
+def _candidate(work: Mapping[str, Any], source: str) -> Dict[str, Any]:
+    earliest, field = earliest_crossref_public_date(work)
+    title, sub = _first(work.get("title")), _first(work.get("subtitle"))
+    return {
+        "doi": normalize_doi(work.get("DOI")),
+        "source": source,
+        "title": f"{title}: {sub}" if sub and sub.lower() not in title.lower() else title,
+        "authors": _surnames(work),
+        "abstract": " ".join(re.sub(r"<[^>]+>", " ", str(work.get("abstract") or "")).split())[:4000],
+        "type": str(work.get("type") or ""),
+        "container_title": _first(work.get("container-title")),
+        "earliest_public_date": earliest.isoformat() if earliest else "",
+        "earliest_date_field": field,
+        "reference_count": int(work.get("reference-count") or len(work.get("reference") or [])),
+    }
+
+
+def fetch_vor_candidates_metadata(
     session: requests.Session,
     *,
     linked_doi: str,
-    title: str,
-    baseline_preprint_doi: str,
+    titles: Sequence[str],
+    preprint_dois: Sequence[str],
+    first_date: str,
 ) -> Dict[str, Any]:
-    """Query Crossref for linked DOI metadata and title-search VoR candidates."""
+    """Collect every record that could be the published version; filtering happens offline later."""
     out: Dict[str, Any] = {
+        "schema": CANDIDATE_SCHEMA,
         "checked_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "crossref_check_ok": False,
-        "linked_doi_record": None,
-        "search_candidates": [],
+        "openalex_check_ok": False,
+        "preprint_authors": [],
+        "preprint_abstract": "",
+        "candidates": [],
         "error": "",
     }
-    if linked_doi and "osf.io/" not in linked_doi and "zenodo." not in linked_doi:
-        st, data, err = _get_json_with_retry(session, f"{CROSSREF_API_BASE}/{linked_doi}")
-        if st == 200 and isinstance(data, Mapping) and isinstance(data.get("message"), Mapping):
-            msg = data["message"]
-            earliest, field = earliest_crossref_public_date(msg)
-            out["linked_doi_record"] = {
-                "doi": normalize_doi(msg.get("DOI") or linked_doi),
-                "title": " ".join((msg.get("title") or [""])[0].split()) if isinstance(msg.get("title"), list) and msg.get("title") else "",
-                "authors_short": "; ".join(
-                    f"{a.get('family', '')}".strip()
-                    for a in (msg.get("author") or [])[:4]
-                    if isinstance(a, Mapping) and a.get("family")
-                ),
-                "type": str(msg.get("type") or ""),
-                "container_title": (msg.get("container-title") or [""])[0] if isinstance(msg.get("container-title"), list) and msg.get("container-title") else "",
-                "earliest_public_date": earliest.isoformat() if earliest else "",
-                "earliest_date_field": field,
-                "reference_count": int(msg.get("reference-count") or len(msg.get("reference") or [])),
-                "has_crossref_references": bool(msg.get("reference")),
-            }
+    found: Dict[str, Dict[str, Any]] = {}
+
+    def add(work: Mapping[str, Any], source: str) -> None:
+        doi = normalize_doi(work.get("DOI"))
+        if not is_possible_vor_doi(doi) or (source != "osf_linked_doi" and work.get("type") not in VOR_TYPES):
+            return
+        if doi in found:
+            if source not in found[doi]["sources"]:
+                found[doi]["sources"].append(source)
+        else:
+            found[doi] = {**_candidate(work, source), "sources": [source]}
+
+    def lookup(doi: str) -> Tuple[int, Mapping[str, Any]]:
+        st, data, _ = _get_json_with_retry(session, f"{CROSSREF_API_BASE}/{quote(doi, safe='/')}")
+        msg = data.get("message") if isinstance(data, Mapping) else None
+        return st, msg if isinstance(msg, Mapping) else {}
+
+    # The preprint's own Crossref record gives authors and abstract (latest version first)
+    for doi in list(reversed(preprint_dois))[:2]:
+        st, work = lookup(doi)
+        if work.get("author"):
+            out["preprint_authors"] = _surnames(work)
+            out["preprint_abstract"] = _candidate(work, "")["abstract"]
+            break
+
+    if linked_doi and is_possible_vor_doi(linked_doi):
+        st, work = lookup(linked_doi)
+        if work:
+            add(work, "osf_linked_doi")
         elif st == 0:
-            out["error"] = f"linked_doi lookup failed: {err}"
+            out["error"] = "linked DOI lookup failed"
             return out
 
+    title = titles[-1] if titles else ""
     if title:
-        st, data, err = _get_json_with_retry(
-            session,
-            CROSSREF_API_BASE,
-            params={
-                "query.title": title,
-                "filter": "type:journal-article,type:book-chapter,type:proceedings-article",
-                "rows": 5,
-            },
-        )
-        if st != 200 or not isinstance(data, Mapping):
-            out["error"] = f"title search failed: {err or st}"
-            return out
-        items = (data.get("message") or {}).get("items") or []
-        norm_title = " ".join(title.lower().split())
-        for msg in items:
-            cand_doi = normalize_doi(msg.get("DOI"))
-            if not cand_doi or cand_doi == baseline_preprint_doi or "osf.io/" in cand_doi:
-                continue
-            # Filter out journal supplemental material companion DOIs (.supp)
-            if cand_doi.endswith(".supp") or "/supp" in cand_doi:
-                continue
-            cand_title = " ".join((msg.get("title") or [""])[0].split()) if isinstance(msg.get("title"), list) and msg.get("title") else ""
-            if cand_title.lower().startswith("supplemental material for "):
-                continue
-            norm_cand = cand_title.lower()
-            sim_set = float(fuzz.token_set_ratio(norm_title, norm_cand)) if cand_title else 0.0
-            sim_sort = float(fuzz.token_sort_ratio(norm_title, norm_cand)) if cand_title else 0.0
-            # Guard against short 2-word book chapters inflating token_set_ratio to 100
-            len_ratio = (len(norm_cand) / max(1, len(norm_title))) if norm_title else 0.0
-            if not (sim_sort >= 72.0 or (sim_set >= 85.0 and len_ratio >= 0.55)):
-                continue
-            earliest, field = earliest_crossref_public_date(msg)
-            # Filter out unrelated historical book chapters published before 2022 unless near-exact title
-            if earliest is not None and earliest.year < 2022 and sim_sort < 90.0:
-                continue
-            authors_short = "; ".join(
-                f"{a.get('family', '')}".strip()
-                for a in (msg.get("author") or [])[:4]
-                if isinstance(a, Mapping) and a.get("family")
-            )
-            out["search_candidates"].append(
-                {
-                    "doi": cand_doi,
-                    "title": cand_title,
-                    "title_similarity": round(sim_sort, 1),
-                    "title_token_set_similarity": round(sim_set, 1),
-                    "authors_short": authors_short,
-                    "type": str(msg.get("type") or ""),
-                    "container_title": (msg.get("container-title") or [""])[0] if isinstance(msg.get("container-title"), list) and msg.get("container-title") else "",
-                    "earliest_public_date": earliest.isoformat() if earliest else "",
-                    "earliest_date_field": field,
-                    "reference_count": int(msg.get("reference-count") or len(msg.get("reference") or [])),
-                }
-            )
+        base = {"filter": ",".join(f"type:{t}" for t in sorted(VOR_TYPES)), "query.title": title}
+        queries = [({**base, "rows": 5}, "crossref_title")]
+        surnames = [a for a in out["preprint_authors"] if a][:3]
+        if surnames:
+            dated = f"{base['filter']},from-pub-date:{first_date[:4]}" if first_date else base["filter"]
+            queries.append(({**base, "filter": dated, "query.author": " ".join(surnames), "rows": 10}, "crossref_title_author"))
+        for params, source in queries:
+            st, data, err = _get_json_with_retry(session, CROSSREF_API_BASE, params=params)
+            if st != 200 or not isinstance(data, Mapping):
+                out["error"] = f"{source} search failed: {err or st}"
+                return out
+            for work in (data.get("message") or {}).get("items") or []:
+                add(work, source)
     out["crossref_check_ok"] = True
+
+    # OpenAlex merges many preprints with their article, including retitled ones
+    if preprint_dois:
+        params = {"filter": "doi:" + "|".join(preprint_dois[-20:]), "select": "doi,locations", "per-page": 25}
+        if os.getenv("OPENALEX_API_KEY"):
+            params["api_key"] = os.environ["OPENALEX_API_KEY"]
+        st, data, err = _get_json_with_retry(session, "https://api.openalex.org/works", params=params)
+        if st == 200 and isinstance(data, Mapping):
+            out["openalex_check_ok"] = True
+            dois = set()
+            for w in data.get("results") or []:
+                urls = [w.get("doi")] + [loc.get("landing_page_url") for loc in w.get("locations") or []]
+                dois |= {normalize_doi(u) for u in urls if u and "doi.org/10." in str(u)}
+            for doi in sorted(d for d in dois if is_possible_vor_doi(d)):
+                if doi in found:
+                    found[doi]["sources"].append("openalex_same_work")
+                else:
+                    add(lookup(doi)[1], "openalex_same_work")
+        else:
+            out["error"] = f"OpenAlex lookup failed: {err or st}"
+    out["candidates"] = list(found.values())
     return out
 
 
@@ -335,26 +352,6 @@ def parse_tei_references_xml(tei_xml_path: Path) -> List[Dict[str, Any]]:
             }
         )
     return refs
-
-
-def run_grobid_on_pdf(pdf_path: Path, tei_out: Path, grobid_url: str) -> bool:
-    """Submit a local PDF to GROBID ``processFulltextDocument``."""
-    endpoint = grobid_url.rstrip("/") + "/api/processFulltextDocument"
-    try:
-        with pdf_path.open("rb") as fh:
-            resp = requests.post(
-                endpoint,
-                files={"input": (pdf_path.name, fh, "application/pdf")},
-                data={"includeRawCitations": "1"},
-                timeout=180,
-            )
-    except requests.RequestException:
-        return False
-    if resp.status_code != 200 or not resp.text.strip():
-        return False
-    tei_out.parent.mkdir(parents=True, exist_ok=True)
-    tei_out.write_text(resp.text, encoding="utf-8")
-    return True
 
 
 def _load_csv(path: Path) -> List[Dict[str, str]]:
@@ -412,21 +409,30 @@ def stage_metadata(
         cache_path = cache_dir / f"{oid}.json"
         payload = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else None
         need_osf = payload is None or not bool((payload.get("osf") or {}).get("osf_check_ok"))
-        need_cr = payload is None or not bool((payload.get("crossref") or {}).get("crossref_check_ok"))
+        cr_old = (payload or {}).get("crossref") or {}
+        need_cr = not (
+            cr_old.get("crossref_check_ok") and cr_old.get("openalex_check_ok") and cr_old.get("schema") == CANDIDATE_SCHEMA
+        )
         if need_osf or need_cr:
             sess = _session(mailto=mailto, osf_token=osf_token)
             osf_meta = fetch_osf_preprint_history(sess, base_id, oid) if need_osf else payload["osf"]
+            versions = osf_meta.get("versions") or []
             linked_doi = normalize_doi(row.get("baseline_pub_doi"))
-            for v in reversed(osf_meta.get("versions") or []):
+            for v in reversed(versions):
                 if v.get("linked_doi") and "osf.io/" not in v["linked_doi"]:
                     linked_doi = v["linked_doi"]
                     break
+            titles = list(dict.fromkeys([row.get("title", "")] + [v.get("title", "") for v in versions]))
+            preprint_dois = list(dict.fromkeys(
+                d for d in [normalize_doi(row.get("baseline_preprint_doi"))] + [v.get("preprint_doi") for v in versions] if d
+            ))
             cr_meta = (
-                fetch_crossref_vor_candidates(
+                fetch_vor_candidates_metadata(
                     sess,
                     linked_doi=linked_doi,
-                    title=row.get("title", ""),
-                    baseline_preprint_doi=normalize_doi(row.get("baseline_preprint_doi")),
+                    titles=[t for t in titles if t],
+                    preprint_dois=preprint_dois,
+                    first_date=min((v["date_created"] for v in versions if v.get("date_created")), default=row.get("date_created", "")),
                 )
                 if need_cr
                 else payload["crossref"]
@@ -455,232 +461,268 @@ def stage_metadata(
 
     review_rows: List[Dict[str, Any]] = []
     for row in eligible_rows:
-        oid = row["osf_id"]
-        base_id = row["base_osf_id"]
-        _, payload = results_by_id[oid]
-        base_surnames = {
-            s.strip().lower()
-            for s in str(row.get("baseline_author_surnames") or "").split(";")
-            if s.strip()
-        }
+        review_rows += build_vor_review_rows(row, results_by_id[row["osf_id"]][1])
+    # Near-certain matches first, so the reviewer can confirm those in one sweep
+    review_rows.sort(key=lambda r: (r["tier"], r["osf_id"]))
 
-        cr = payload["crossref"]
-        linked_rec = cr.get("linked_doi_record")
-        candidates = []
-        if linked_rec:
-            candidates.append(("osf_linked_doi", linked_rec))
-        for c in cr.get("search_candidates") or []:
-            if linked_rec and c["doi"] == linked_rec["doi"]:
-                continue
-            cand_surnames = {
-                s.strip().lower()
-                for s in str(c.get("authors_short") or "").split(";")
-                if s.strip()
-            }
-            # When baseline author surnames are known, require >=1 surname overlap OR >=92% title match
-            if base_surnames and cand_surnames and not (base_surnames & cand_surnames) and float(c.get("title_similarity") or 0) < 92.0:
-                continue
-            candidates.append(("crossref_title_search", c))
-
-        for source, cand in candidates:
-            # Deliberately OMIT arm and cluster_id for blinded verification!
-            review_rows.append(
-                {
-                    "osf_id": oid,
-                    "base_osf_id": base_id,
-                    "baseline_date_created": row.get("date_created", "")[:10],
-                    "baseline_title": row.get("title", ""),
-                    "candidate_source": source,
-                    "candidate_doi": cand.get("doi", ""),
-                    "candidate_title": cand.get("title", ""),
-                    "candidate_authors": cand.get("authors_short", ""),
-                    "title_similarity": cand.get("title_similarity", 100.0 if source == "osf_linked_doi" else ""),
-                    "container_title": cand.get("container_title", ""),
-                    "earliest_public_date": cand.get("earliest_public_date", ""),
-                    "earliest_date_field": cand.get("earliest_date_field", ""),
-                    "reviewer_decision": "",  # Fill: confirmed_vor | confirmed_postprint | not_same_paper
-                    "reviewer_earliest_date_override": "",
-                    "reviewer_notes": "",
-                }
-            )
-
+    # Decisions already entered are kept when the sheet is rebuilt
     review_path = out_dir / "manual_review_vor_blinded.csv"
-    existing_rev = _load_csv(review_path) if review_path.exists() else []
-    if not existing_rev:
-        _write_csv(
-            review_path,
-            [
-                "osf_id", "base_osf_id", "baseline_date_created", "baseline_title",
-                "candidate_source", "candidate_doi", "candidate_title", "candidate_authors",
-                "title_similarity", "container_title", "earliest_public_date", "earliest_date_field",
-                "reviewer_decision", "reviewer_earliest_date_override", "reviewer_notes",
-            ],
-            review_rows,
+    decided = {(r["osf_id"], r["candidate_doi"]): r for r in _load_csv(review_path) if str(r.get("reviewer_decision") or "").strip()}
+    for r in review_rows:
+        old = decided.pop((r["osf_id"], r["candidate_doi"]), None)
+        if old:
+            r.update({k: old.get(k, "") for k in ("reviewer_decision", "reviewer_earliest_date_override", "reviewer_notes")})
+    for old in decided.values():  # a decided row never disappears
+        if old["osf_id"] in results_by_id:
+            review_rows.append({**{k: "" for k in VOR_REVIEW_FIELDS}, **{k: v for k, v in old.items() if k in VOR_REVIEW_FIELDS}, "tier": "Z"})
+    _write_csv(review_path, VOR_REVIEW_FIELDS, review_rows)
+    n_fail = sum(1 for _, pl in results_by_id.values() if not pl["crossref"].get("openalex_check_ok") or not pl["crossref"].get("crossref_check_ok"))
+    print(f"[metadata] {len(review_rows)} candidates for {len({r['osf_id'] for r in review_rows})} preprints -> {review_path}")
+    n_osf = sum(1 for _, pl in results_by_id.values() if not pl["osf"].get("osf_check_ok"))
+    if n_fail or n_osf:
+        print(f"[metadata] incomplete checks: {n_osf} OSF, {n_fail} Crossref/OpenAlex; rerun this stage")
+
+
+VOR_REVIEW_FIELDS = [
+    "tier", "osf_id", "base_osf_id", "baseline_date_created", "first_version_date", "baseline_title", "preprint_authors",
+    "candidate_source", "candidate_doi", "candidate_url", "candidate_title", "candidate_authors", "title_similarity",
+    "authors_shared", "author_overlap", "abstract_similarity", "match_reason", "container_title",
+    "earliest_public_date", "earliest_date_field",
+    "reviewer_decision",  # confirmed_vor | confirmed_postprint | not_same_paper
+    "reviewer_earliest_date_override", "reviewer_notes",
+]
+
+
+def build_vor_review_rows(row: Mapping[str, str], payload: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Reviewable candidates for one preprint. Arm and cluster are deliberately left out."""
+    cr, versions = payload["crossref"], payload["osf"].get("versions") or []
+    first = min((v["date_created"] for v in versions if v.get("date_created")), default=row.get("date_created", ""))
+    first_dt = parse_iso_datetime(first)
+    rows: List[Dict[str, Any]] = []
+    for c in cr.get("candidates") or []:
+        cand_dt = parse_iso_datetime(c.get("earliest_public_date"))
+        sources = c.get("sources") or [c.get("source", "")]
+        direct = [s for s in sources if s in ("osf_linked_doi", "openalex_same_work")]
+        ev = assess_candidate(
+            source=direct[0] if direct else sources[0],
+            preprint_titles=[row.get("title", "")] + [v.get("title", "") for v in versions],
+            preprint_authors=cr.get("preprint_authors") or [],
+            preprint_abstract=cr.get("preprint_abstract") or "",
+            first_version_date=first_dt.date() if first_dt else None,
+            cand_title=c.get("title", ""),
+            cand_authors=c.get("authors") or [],
+            cand_abstract=c.get("abstract") or "",
+            cand_date=cand_dt.date() if cand_dt else None,
         )
-        print(f"[metadata] Wrote blinded VoR/postprint review queue ({len(review_rows)} candidates) -> {review_path}")
-    else:
-        print(f"[metadata] Preserved existing {review_path} (delete/rename to regenerate)")
+        if not ev.tier:
+            continue
+        rows.append({
+            "tier": ev.tier,
+            "osf_id": row["osf_id"],
+            "base_osf_id": row["base_osf_id"],
+            "baseline_date_created": row.get("date_created", "")[:10],
+            "first_version_date": first[:10],
+            "baseline_title": row.get("title", ""),
+            "preprint_authors": "; ".join(cr.get("preprint_authors") or []),
+            "candidate_source": "+".join(sources),
+            "candidate_doi": c["doi"],
+            "candidate_url": f"https://doi.org/{c['doi']}",
+            "candidate_title": c.get("title", ""),
+            "candidate_authors": "; ".join(c.get("authors") or []),
+            "title_similarity": ev.title_similarity,
+            "authors_shared": ev.authors_shared,
+            "author_overlap": ev.author_overlap,
+            "abstract_similarity": "" if ev.abstract_similarity is None else ev.abstract_similarity,
+            "match_reason": ev.reason,
+            "container_title": c.get("container_title", ""),
+            "earliest_public_date": c.get("earliest_public_date", ""),
+            "earliest_date_field": c.get("earliest_date_field", ""),
+            "reviewer_decision": "", "reviewer_earliest_date_override": "", "reviewer_notes": "",
+        })
+    return drop_redundant(rows)
 
 
-def _download_file(session: requests.Session, url: str, dest: Path) -> Tuple[bool, str]:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists() and dest.stat().st_size > 1000:
-        return True, hashlib.sha256(dest.read_bytes()).hexdigest()
-    try:
-        with session.get(url, stream=True, timeout=60) as resp:
-            if resp.status_code != 200:
-                return False, ""
-            h = hashlib.sha256()
-            with dest.open("wb") as fh:
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if chunk:
-                        fh.write(chunk)
-                        h.update(chunk)
-        return True, h.hexdigest()
-    except requests.RequestException:
-        return False, ""
+def load_confirmed_vors(review_path: Path, *, require_reviewed: bool) -> Dict[str, Dict[str, str]]:
+    rows = _load_csv(review_path)
+    unreviewed = [r for r in rows if not str(r.get("reviewer_decision") or "").strip()]
+    if require_reviewed and unreviewed:
+        raise SystemExit(f"Refusing --require-reviewed: {len(unreviewed)} rows in {review_path} lack reviewer_decision.")
+    confirmed: Dict[str, Dict[str, str]] = {}
+    for r in rows:
+        if str(r.get("reviewer_decision") or "").strip().lower() not in {"confirmed_vor", "confirmed_postprint"}:
+            continue
+        other = confirmed.get(r["osf_id"])
+        if other and other["candidate_doi"] != r["candidate_doi"]:
+            raise SystemExit(f"{r['osf_id']} has two confirmed published versions; keep one in {review_path}")
+        confirmed[r["osf_id"]] = r
+    return confirmed
 
 
-def _convert_docx_to_pdf(docx_path: Path, pdf_out: Path) -> bool:
-    try:
-        subprocess.run(
-            ["soffice", "--headless", "--convert-to", "pdf", "--outdir", str(pdf_out.parent), str(docx_path)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=90,
-        )
-        expected = pdf_out.parent / (docx_path.stem + ".pdf")
-        if expected.exists():
-            if expected != pdf_out:
-                expected.rename(pdf_out)
-            return True
-    except Exception:
-        return False
-    return False
+@dataclass
+class DocumentPlan:
+    """What the confirmed decisions call for, before knowing whether it can be read."""
+
+    meta: Dict[str, Any]
+    versions_by_id: Dict[str, Mapping[str, Any]]
+    vor_doi: str
+    vor_date: str
+    vor_title: str
+    vor_journal: str
+    args: Dict[str, Any]
+    probe: Any
 
 
-def _try_extract_vor_references(
+def plan_document(row: Mapping[str, str], out_dir: Path, cutoff_utc: dt.datetime, rev: Optional[Mapping[str, str]]) -> Optional[DocumentPlan]:
+    cache_path = out_dir / "cache" / "metadata" / f"{row['osf_id']}.json"
+    if not cache_path.exists():
+        return None
+    meta = json.loads(cache_path.read_text(encoding="utf-8"))
+    rev = rev or {}
+    vor_doi = normalize_doi(rev.get("candidate_doi"))
+    vor_date = rev.get("reviewer_earliest_date_override") or rev.get("earliest_public_date") or ""
+    versions = meta["osf"].get("versions") or []
+    args = dict(
+        baseline_osf_id=row["osf_id"],
+        baseline_date_created=row.get("date_created", ""),
+        baseline_file_sha256="",
+        cutoff_utc=cutoff_utc,
+        osf_check_ok=bool(meta["osf"].get("osf_check_ok")),
+        osf_whole_preprint_withdrawn=bool(meta["osf"].get("whole_preprint_withdrawn")),
+        osf_versions=versions,
+        crossref_check_ok=bool(meta["crossref"].get("crossref_check_ok")),
+        confirmed_vor_doi=vor_doi,
+        confirmed_vor_earliest_date=vor_date,
+    )
+    return DocumentPlan(
+        meta=meta, versions_by_id={v["osf_id"]: v for v in versions}, vor_doi=vor_doi, vor_date=vor_date,
+        vor_title=rev.get("candidate_title") or row.get("title", ""), vor_journal=rev.get("container_title") or "", args=args,
+        probe=classify_followup_document(**args, vor_parse_ok=True, updated_preprint_parse_ok=True),
+    )
+
+
+FETCH_FIELDS = ["pdf_id", "osf_id", "kind", "doi", "status", "route", "version_check", "pdf_sha256", "error", "checked_at_utc"]
+VOR_PDF_REVIEW_FIELDS = [
+    "osf_id", "doi", "journal", "route", "version_check", "pdf_sha256", "file", "first_lines",
+    "reviewer_decision",  # accept | reject
+    "reviewer_notes",
+]
+
+
+def stage_fetch(
     *,
-    session: requests.Session,
-    osf_id: str,
-    vor_doi: str,
-    manual_pdfs_dir: Path,
-    work_dir: Path,
-    grobid_url: str,
-    grobid_alive: bool,
+    eligible_rows: Sequence[Mapping[str, str]],
+    out_dir: Path,
+    cutoff_utc: dt.datetime,
     mailto: str,
-    augmenter: Optional[LocalDoiAugmenter],
-) -> Tuple[bool, str, List[Dict[str, Any]], str]:
-    """Attempt VoR reference extraction: manual PDF -> Unpaywall OA PDF -> Crossref ref deposit."""
-    tei_out = work_dir / "tei" / f"{osf_id}__vor.tei.xml"
-    manual_pdf = manual_pdfs_dir / f"{osf_id}.pdf"
-    if not manual_pdf.exists():
-        alt_pdf = manual_pdfs_dir / f"{vor_doi.replace('/', '_')}.pdf"
-        if alt_pdf.exists():
-            manual_pdf = alt_pdf
+    osf_token: str,
+    require_reviewed: bool,
+    browser: bool,
+    max_browser: int,
+) -> None:
+    """Download the PDFs that the confirmed decisions call for into ``work/pdfs``."""
+    work = out_dir / "work"
+    pdfs, raw, held = work / "pdfs", work / "raw", work / "held"
+    for d in (pdfs, raw, held, work / "tei"):
+        d.mkdir(parents=True, exist_ok=True)
+    session = _session(mailto=mailto, osf_token=osf_token)
+    confirmed = load_confirmed_vors(out_dir / "manual_review_vor_blinded.csv", require_reviewed=require_reviewed)
+    log = {r["pdf_id"]: r for r in _load_csv(out_dir / "fetch_log.csv")}
+    review_path = out_dir / "manual_review_vor_pdf_blinded.csv"
+    reviews = {(r["osf_id"], r["pdf_sha256"]): r for r in _load_csv(review_path)}
+    state = {"osf_failures": 0, "browser_left": max_browser if browser else 0}
 
-    pdf_to_parse: Optional[Path] = manual_pdf if manual_pdf.exists() else None
-    source_used = "manual_pdf" if pdf_to_parse else ""
-    doc_hash = ""
+    def save() -> None:
+        _write_csv(out_dir / "fetch_log.csv", FETCH_FIELDS, [log[k] for k in sorted(log)])
+        _write_csv(review_path, VOR_PDF_REVIEW_FIELDS, [reviews[k] for k in sorted(reviews)])
 
-    if pdf_to_parse is None and mailto and grobid_alive:
-        st, up, _ = _get_json_with_retry(
-            session, f"{UNPAYWALL_API_BASE}/{vor_doi}", params={"email": mailto}
-        )
-        if st == 200 and isinstance(up, Mapping):
-            best = up.get("best_oa_location") or {}
-            oa_pdf_url = str(best.get("url_for_pdf") or "")
-            if oa_pdf_url:
-                dl_path = work_dir / "pdfs" / f"{osf_id}__vor.pdf"
-                ok, doc_hash = _download_file(session, oa_pdf_url, dl_path)
-                if ok and dl_path.stat().st_size > 2000:
-                    pdf_to_parse = dl_path
-                    source_used = "unpaywall_oa_pdf"
+    def record(pdf_id: str, oid: str, kind: str, status: str, **kw: str) -> None:
+        log[pdf_id] = {"pdf_id": pdf_id, "osf_id": oid, "kind": kind, "status": status,
+                       "checked_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **kw}
+        save()
 
-    if pdf_to_parse is not None and (tei_out.exists() or grobid_alive):
-        if not doc_hash:
-            doc_hash = hashlib.sha256(pdf_to_parse.read_bytes()).hexdigest()
-        if tei_out.exists() or run_grobid_on_pdf(pdf_to_parse, tei_out, grobid_url):
-            refs = parse_tei_references_xml(tei_out)
-            if refs:
-                if augmenter is not None:
-                    refs = augmenter.augment_references(refs)
-                return True, source_used, refs, doc_hash
+    def install(src: Path, pdf_id: str) -> str:
+        dest = pdfs / f"{pdf_id}.pdf"
+        shutil.copyfile(src, dest)
+        (work / "tei" / f"{pdf_id}.tei.xml").unlink(missing_ok=True)  # never keep TEI of an earlier file
+        return fulltext.sha256(dest)
 
-    # Crossref deposited structured references (publisher-supplied reference list)
-    st, cr, _ = _get_json_with_retry(session, f"{CROSSREF_API_BASE}/{vor_doi}")
-    if st == 200 and isinstance(cr, Mapping):
-        cr_refs = (cr.get("message") or {}).get("reference") or []
-        if cr_refs:
-            parsed_refs: List[Dict[str, Any]] = []
-            for idx, r in enumerate(cr_refs, start=1):
-                author = str(r.get("author") or "").strip()
-                parsed_refs.append(
-                    {
-                        "ref_id": f"cr{idx}",
-                        "doi": normalize_doi(r.get("DOI")),
-                        "doi_source": "crossref_deposit" if r.get("DOI") else "",
-                        "title": str(r.get("article-title") or r.get("volume-title") or ""),
-                        "journal": str(r.get("journal-title") or ""),
-                        "authors": [author] if author else [],
-                        "year": str(r.get("year") or ""),
-                        "raw_citation": str(r.get("unstructured") or ""),
-                    }
-                )
-            if augmenter is not None:
-                parsed_refs = augmenter.augment_references(parsed_refs)
-            return True, "crossref_reference_deposit", parsed_refs, doc_hash
+    def fetch_osf(oid: str, version: Mapping[str, Any]) -> None:
+        vid = str(version["osf_id"])
+        if (pdfs / f"{vid}.pdf").exists() and log.get(vid, {}).get("status") == "ok":
+            return
+        st, data, err = _get_json_with_retry(session, str(version.get("primary_file_api_url") or ""))
+        node = (data or {}).get("data") or {}
+        url, name = (node.get("links") or {}).get("download"), str((node.get("attributes") or {}).get("name") or "file.pdf")
+        ok, err = (False, err or f"OSF file record HTTP {st}")
+        src = raw / f"{vid}{Path(name).suffix.lower() or '.pdf'}"
+        if url:
+            ok, err = fulltext.download(session, url, src)
+        if ok and not fulltext.is_pdf(src):
+            converted = raw / f"{vid}__converted.pdf"
+            ok = src.suffix in {".docx", ".doc", ".odt", ".rtf"} and fulltext.convert_to_pdf(src, converted)
+            src, err = converted, "" if ok else f"not a PDF and not convertible ({src.suffix})"
+        state["osf_failures"] = 0 if ok or not err.startswith(("HTTP 5", "HTTP 403", "HTTP 429", "Conn", "Read")) else state["osf_failures"] + 1
+        record(vid, oid, "osf_version", "ok" if ok else "failed", route="osf", error=err, pdf_sha256=install(src, vid) if ok else "")
+        if state["osf_failures"] >= 5:
+            raise SystemExit("Five OSF downloads in a row failed on OSF's side; rerun --stage fetch later")
 
-    return False, "inaccessible", [], doc_hash
+    def fetch_vor(oid: str, plan: DocumentPlan) -> bool:
+        pdf_id = f"{oid}__vor"
+        manual = [out_dir / "manual_pdfs" / f"{n}.pdf" for n in (oid, plan.vor_doi.replace("/", "_"), plan.vor_doi.replace("/", "--"))]
+        manual_pdf = next((m for m in manual if fulltext.is_pdf(m)), None)
+        prev = log.get(pdf_id, {})
+        if prev.get("status") == "ok" and prev.get("doi") == plan.vor_doi and (pdfs / f"{pdf_id}.pdf").exists() and not manual_pdf:
+            return True
+        # A decision about another DOI must not leave its file behind
+        (pdfs / f"{pdf_id}.pdf").unlink(missing_ok=True)
+        (work / "tei" / f"{pdf_id}.tei.xml").unlink(missing_ok=True)
 
+        found = [("manual_pdf", manual_pdf)] if manual_pdf else fulltext.fetch_vor_candidates(
+            session, doi=plan.vor_doi, title=plan.vor_title, mailto=mailto, scratch=work / "scratch", budget=state)
+        seen: List[str] = []
+        for route, path in found:
+            digest = fulltext.sha256(path)
+            check = fulltext.classify_vor_pdf(path, vor_doi=plan.vor_doi, journal=plan.vor_journal)
+            decision = str(reviews.get((oid, digest), {}).get("reviewer_decision") or "").strip().lower()
+            if decision == "accept" or (check == "published" and decision != "reject"):
+                record(pdf_id, oid, "vor", "ok", doi=plan.vor_doi, route=route,
+                       version_check="reviewer_accepted" if decision == "accept" else check, pdf_sha256=install(path, pdf_id))
+                return True
+            seen.append(f"{route}:{check}")
+            if not decision:
+                keep = held / f"{oid}__{digest[:10]}.pdf"
+                shutil.copyfile(path, keep)
+                reviews[(oid, digest)] = {
+                    "osf_id": oid, "doi": plan.vor_doi, "journal": plan.vor_journal, "route": route, "version_check": check,
+                    "pdf_sha256": digest, "file": str(keep.relative_to(out_dir)),
+                    "first_lines": " ".join(fulltext.pdf_text(path, 1, 1).split())[:300],
+                    "reviewer_decision": "", "reviewer_notes": "",
+                }
+        record(pdf_id, oid, "vor", "not_published_version" if seen else "not_found", doi=plan.vor_doi,
+               error="; ".join(seen), version_check=seen[-1].split(":")[1] if seen else "")
+        return False
 
-def _try_extract_osf_version_references(
-    *,
-    session: requests.Session,
-    osf_version: Mapping[str, Any],
-    work_dir: Path,
-    grobid_url: str,
-    grobid_alive: bool,
-    augmenter: Optional[LocalDoiAugmenter],
-) -> Tuple[bool, List[Dict[str, Any]], str]:
-    vid = str(osf_version.get("osf_id") or "")
-    pf_api = str(osf_version.get("primary_file_api_url") or "")
-    tei_out = work_dir / "tei" / f"{vid}.tei.xml"
-    if not vid:
-        return False, [], ""
-    if not tei_out.exists() and (not pf_api or not grobid_alive):
-        return False, [], ""
-
-    doc_hash = ""
-    if not tei_out.exists():
-        st, fdata, _ = _get_json_with_retry(session, pf_api)
-        if st != 200 or not isinstance(fdata, Mapping):
-            return False, [], ""
-        attrs = (fdata.get("data") or {}).get("attributes") or {}
-        dl_url = str(((fdata.get("data") or {}).get("links") or {}).get("download") or "")
-        fname = str(attrs.get("name") or f"{vid}.pdf")
-        if not dl_url:
-            return False, [], ""
-        raw_dest = work_dir / "pdfs" / f"{vid}_{Path(fname).name}"
-        ok, doc_hash = _download_file(session, dl_url, raw_dest)
-        if not ok:
-            return False, [], ""
-        pdf_path = raw_dest
-        if raw_dest.suffix.lower() in {".docx", ".doc"}:
-            pdf_out = work_dir / "pdfs" / f"{vid}.pdf"
-            if not _convert_docx_to_pdf(raw_dest, pdf_out):
-                return False, [], doc_hash
-            pdf_path = pdf_out
-        if not run_grobid_on_pdf(pdf_path, tei_out, grobid_url):
-            return False, [], doc_hash
-
-    refs = parse_tei_references_xml(tei_out)
-    if not refs:
-        return False, [], doc_hash
-    if augmenter is not None:
-        refs = augmenter.augment_references(refs)
-    return True, refs, doc_hash
+    for i, row in enumerate(eligible_rows, start=1):
+        oid = row["osf_id"]
+        plan = plan_document(row, out_dir, cutoff_utc, confirmed.get(oid))
+        if plan is None:
+            continue
+        if plan.probe.followup_status == "version_of_record":
+            if not fetch_vor(oid, plan) and plan.probe.fallback_preprint_osf_id in plan.versions_by_id:
+                fetch_osf(oid, plan.versions_by_id[plan.probe.fallback_preprint_osf_id])
+        elif plan.probe.followup_status == "updated_preprint" and plan.probe.selected_osf_id in plan.versions_by_id:
+            fetch_osf(oid, plan.versions_by_id[plan.probe.selected_osf_id])
+        if i % 25 == 0 or i == len(eligible_rows):
+            print(f"  [fetch] {i}/{len(eligible_rows)}", flush=True)
+    save()
+    counts: Dict[str, int] = {}
+    for r in log.values():
+        key = f"{r['kind']} {r['status']}"
+        counts[key] = counts.get(key, 0) + 1
+    print("[fetch] " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())))
+    open_reviews = sum(1 for r in reviews.values() if not str(r.get("reviewer_decision") or "").strip())
+    if open_reviews:
+        print(f"[fetch] {open_reviews} copies are not clearly the published version -> {review_path}")
 
 
 def stage_extract(
@@ -689,231 +731,127 @@ def stage_extract(
     out_dir: Path,
     cutoff_utc: dt.datetime,
     mailto: str,
-    osf_token: str,
-    grobid_url: str,
     require_reviewed: bool,
     skip_doi_augment: bool,
 ) -> None:
-    cache_dir = out_dir / "cache" / "metadata"
-    manual_pdfs_dir = out_dir / "manual_pdfs"
-    work_dir = out_dir / "work"
-    session = _session(mailto=mailto, osf_token=osf_token)
+    tei_dir = out_dir / "work" / "tei"
+    session = _session(mailto=mailto)
+    confirmed = load_confirmed_vors(out_dir / "manual_review_vor_blinded.csv", require_reviewed=require_reviewed)
+    fetch_log = {r["pdf_id"]: r for r in _load_csv(out_dir / "fetch_log.csv")}
+    grobid = fulltext.load_grobid_results(tei_dir)
+    augmenter = None if skip_doi_augment else LocalDoiAugmenter(cache_path=out_dir / "cache" / "api_cache.sqlite", mailto=mailto)
+    ref_cache = out_dir / "cache" / "extracted_refs"
+    ref_cache.mkdir(parents=True, exist_ok=True)
 
-    grobid_alive = _grobid_is_alive(grobid_url)
-    print(f"[extract] GROBID ({grobid_url or 'unset'}) alive={grobid_alive}; doi_augment={not skip_doi_augment}")
+    def augmented(key: str, refs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Augment once per distinct input list, so a new file can never reuse an old result."""
+        digest = hashlib.sha256(json.dumps(refs, sort_keys=True).encode()).hexdigest()[:16]
+        path = ref_cache / f"{key}__{digest}.json"
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+        if augmenter is not None:
+            refs = augmenter.augment_references(refs)
+            path.write_text(json.dumps(refs), encoding="utf-8")
+        return refs
 
-    augmenter = (
-        None
-        if skip_doi_augment
-        else LocalDoiAugmenter(cache_path=out_dir / "cache" / "api_cache.sqlite", mailto=mailto)
-    )
+    def from_tei(pdf_id: str) -> Tuple[List[Dict[str, Any]], str]:
+        """References and, if there are none, the step that failed."""
+        tei, entry = tei_dir / f"{pdf_id}.tei.xml", fetch_log.get(pdf_id, {})
+        if entry.get("status") != "ok":
+            return [], "not_fetched" if not entry else f"download_{entry['status']}"
+        res = grobid.get(pdf_id, {})
+        if not tei.exists():
+            return [], f"grobid_{res.get('status', 'not_run')}"
+        if res.get("pdf_sha256") and res["pdf_sha256"] != entry.get("pdf_sha256"):
+            return [], "grobid_stale"
+        refs = parse_tei_references_xml(tei)
+        return (augmented(pdf_id, refs), "") if refs else ([], "grobid_no_references")
 
-    review_path = out_dir / "manual_review_vor_blinded.csv"
-    review_rows = _load_csv(review_path)
-    unreviewed = [r for r in review_rows if not str(r.get("reviewer_decision") or "").strip()]
-    if require_reviewed and unreviewed:
-        raise SystemExit(
-            f"Refusing --require-reviewed: {len(unreviewed)} rows in {review_path} lack reviewer_decision."
-        )
-
-    confirmed_by_osf: Dict[str, Dict[str, str]] = {}
-    for r in review_rows:
-        dec = str(r.get("reviewer_decision") or "").strip().lower()
-        if dec in {"confirmed_vor", "confirmed_postprint"}:
-            confirmed_by_osf[r["osf_id"]] = r
+    def from_crossref(oid: str, doi: str) -> List[Dict[str, Any]]:
+        st, data, _ = _get_json_with_retry(session, f"{CROSSREF_API_BASE}/{quote(doi, safe='/')}")
+        deposited = ((data or {}).get("message") or {}).get("reference") or [] if st == 200 else []
+        refs = [
+            {
+                "ref_id": f"cr{i}",
+                "doi": normalize_doi(r.get("DOI")),
+                "doi_source": "crossref_deposit" if r.get("DOI") else "",
+                "title": str(r.get("article-title") or r.get("volume-title") or ""),
+                "journal": str(r.get("journal-title") or ""),
+                "authors": [str(r["author"]).strip()] if r.get("author") else [],
+                "year": str(r.get("year") or ""),
+                "raw_citation": str(r.get("unstructured") or ""),
+            }
+            for i, r in enumerate(deposited, start=1)
+        ]
+        return augmented(f"{oid}__crossref", refs) if refs else []
 
     doc_rows: List[Dict[str, Any]] = []
     ref_rows: List[Dict[str, Any]] = []
-    fallback_ref_rows: List[Dict[str, Any]] = []
-
-    extracted_cache_dir = out_dir / "cache" / "extracted_refs"
-    extracted_cache_dir.mkdir(parents=True, exist_ok=True)
-
+    fallback_rows: List[Dict[str, Any]] = []
     try:
         for idx, row in enumerate(eligible_rows, start=1):
-            oid = row["osf_id"]
-            base_id = row["base_osf_id"]
-            baseline_refs_n = int(row.get("total_references") or 0)
-            cache_path = cache_dir / f"{oid}.json"
-            if not cache_path.exists():
-                doc_rows.append(
-                    {
-                        "osf_id": oid,
-                        "base_osf_id": base_id,
-                        "followup_status": "metadata_check_failed",
-                        "selected_source": "none",
-                        "selected_osf_id": "",
-                        "selected_doi": "",
-                        "selected_public_date": "",
-                        "retrieval_method": "",
-                        "document_sha256": "",
-                        "followup_ref_count": 0,
-                        "bibliography_complete": False,
-                        "fallback_preprint_status": "",
-                        "fallback_preprint_osf_id": "",
-                        "fallback_ref_count": 0,
-                        "selection_reason": "Metadata cache missing; run --stage metadata first",
-                    }
-                )
+            oid, baseline_n = row["osf_id"], int(row.get("total_references") or 0)
+            plan = plan_document(row, out_dir, cutoff_utc, confirmed.get(oid))
+            doc: Dict[str, Any] = {"osf_id": oid, "base_osf_id": row["base_osf_id"], "followup_ref_count": 0, "fallback_ref_count": 0}
+            if plan is None:
+                doc.update(followup_status="metadata_check_failed", selected_source="none", bibliography_complete=False,
+                           selection_reason="Metadata cache missing; run --stage metadata first")
+                doc_rows.append(doc)
                 continue
 
-            meta = json.loads(cache_path.read_text(encoding="utf-8"))
-            osf_meta = meta["osf"]
-            cr_meta = meta["crossref"]
-            versions = osf_meta.get("versions") or []
-            versions_by_id = {v["osf_id"]: v for v in versions}
+            def complete(refs: Sequence[Any]) -> bool:
+                return bibliography_completeness_ok(baseline_ref_count=baseline_n, followup_ref_count=len(refs))
 
-            rev = confirmed_by_osf.get(oid)
-            vor_doi = normalize_doi(rev["candidate_doi"]) if rev else ""
-            vor_date = (rev.get("reviewer_earliest_date_override") or rev.get("earliest_public_date") or "") if rev else ""
-
-            probe = classify_followup_document(
-                baseline_osf_id=oid,
-                baseline_date_created=row.get("date_created", ""),
-                baseline_file_sha256="",
-                cutoff_utc=cutoff_utc,
-                osf_check_ok=bool(osf_meta.get("osf_check_ok")),
-                osf_whole_preprint_withdrawn=bool(osf_meta.get("whole_preprint_withdrawn")),
-                osf_versions=versions,
-                crossref_check_ok=bool(cr_meta.get("crossref_check_ok")),
-                confirmed_vor_doi=vor_doi,
-                confirmed_vor_earliest_date=vor_date,
-                vor_parse_ok=True,
-                updated_preprint_parse_ok=True,
-            )
-
-            vor_parse_ok: Optional[bool] = None
-            upd_parse_ok: Optional[bool] = None
-            retrieval_method = ""
-            doc_hash = ""
-            selected_refs: List[Dict[str, Any]] = []
-            fb_status = ""
+            refs: List[Dict[str, Any]] = []
             fb_refs: List[Dict[str, Any]] = []
-
-            ref_cache_file = extracted_cache_dir / f"{oid}__{probe.followup_status}.json"
-            if probe.followup_status == "version_of_record":
-                if ref_cache_file.exists():
-                    cached_ex = json.loads(ref_cache_file.read_text(encoding="utf-8"))
-                    ok, method, refs, doc_hash = (
-                        bool(cached_ex.get("ok")),
-                        str(cached_ex.get("method") or ""),
-                        list(cached_ex.get("refs") or []),
-                        str(cached_ex.get("doc_hash") or ""),
-                    )
+            vor_ok: Optional[bool] = None
+            upd_ok: Optional[bool] = None
+            method = fb_status = pdf_id = grobid_problem = ""
+            if plan.probe.followup_status == "version_of_record":
+                pdf_id = f"{oid}__vor"
+                refs, grobid_problem = from_tei(pdf_id)
+                if refs and not complete(refs):
+                    grobid_problem = f"incomplete_grobid_list_{len(refs)}"
+                if not grobid_problem:
+                    method = "vor_pdf_grobid"
                 else:
-                    ok, method, refs, doc_hash = _try_extract_vor_references(
-                        session=session,
-                        osf_id=oid,
-                        vor_doi=vor_doi,
-                        manual_pdfs_dir=manual_pdfs_dir,
-                        work_dir=work_dir,
-                        grobid_url=grobid_url,
-                        grobid_alive=grobid_alive,
-                        mailto=mailto,
-                        augmenter=augmenter,
-                    )
-                    if ok:
-                        ref_cache_file.write_text(
-                            json.dumps({"ok": ok, "method": method, "doc_hash": doc_hash, "refs": refs}) + "\n",
-                            encoding="utf-8",
-                        )
-                vor_parse_ok = ok and bibliography_completeness_ok(
-                    baseline_ref_count=baseline_refs_n, followup_ref_count=len(refs)
-                )
-                retrieval_method = method
-                if vor_parse_ok:
-                    selected_refs = refs
-                elif probe.fallback_preprint_osf_id and probe.fallback_preprint_osf_id in versions_by_id:
-                    fb_ok, fb_r, _ = _try_extract_osf_version_references(
-                        session=session,
-                        osf_version=versions_by_id[probe.fallback_preprint_osf_id],
-                        work_dir=work_dir,
-                        grobid_url=grobid_url,
-                        grobid_alive=grobid_alive,
-                        augmenter=augmenter,
-                    )
-                    if fb_ok and bibliography_completeness_ok(baseline_ref_count=baseline_refs_n, followup_ref_count=len(fb_r)):
-                        fb_status = "updated_preprint_parsed"
-                        fb_refs = fb_r
-                    else:
-                        fb_status = "updated_preprint_parse_failed"
+                    pdf_id, refs = "", from_crossref(oid, plan.vor_doi)
+                    method = "crossref_reference_deposit" if complete(refs) else "inaccessible"
+                vor_ok = method != "inaccessible"
+                fb = plan.probe.fallback_preprint_osf_id
+                if not vor_ok and fb in plan.versions_by_id:
+                    fb_refs, _ = from_tei(fb)
+                    fb_status = "updated_preprint_parsed" if complete(fb_refs) else "updated_preprint_parse_failed"
+                    fb_refs = fb_refs if complete(fb_refs) else []
+            elif plan.probe.followup_status == "updated_preprint":
+                pdf_id = plan.probe.selected_osf_id
+                refs, grobid_problem = from_tei(pdf_id)
+                upd_ok = complete(refs)
+                if refs and not upd_ok:
+                    grobid_problem = f"incomplete_grobid_list_{len(refs)}"
+                method = "osf_grobid" if upd_ok else grobid_problem
 
-            elif probe.followup_status == "updated_preprint" and probe.selected_osf_id in versions_by_id:
-                if ref_cache_file.exists():
-                    cached_ex = json.loads(ref_cache_file.read_text(encoding="utf-8"))
-                    ok, refs, doc_hash = (
-                        bool(cached_ex.get("ok")),
-                        list(cached_ex.get("refs") or []),
-                        str(cached_ex.get("doc_hash") or ""),
-                    )
-                else:
-                    ok, refs, doc_hash = _try_extract_osf_version_references(
-                        session=session,
-                        osf_version=versions_by_id[probe.selected_osf_id],
-                        work_dir=work_dir,
-                        grobid_url=grobid_url,
-                        grobid_alive=grobid_alive,
-                        augmenter=augmenter,
-                    )
-                    if ok:
-                        ref_cache_file.write_text(
-                            json.dumps({"ok": ok, "doc_hash": doc_hash, "refs": refs}) + "\n",
-                            encoding="utf-8",
-                        )
-                upd_parse_ok = ok and bibliography_completeness_ok(
-                    baseline_ref_count=baseline_refs_n, followup_ref_count=len(refs)
-                )
-                retrieval_method = "osf_grobid" if upd_parse_ok else ("grobid_unavailable" if not grobid_alive else "osf_parse_failed")
-                if upd_parse_ok:
-                    selected_refs = refs
-
+            final = classify_followup_document(**plan.args, vor_parse_ok=vor_ok, updated_preprint_parse_ok=upd_ok)
+            if vor_ok is False or upd_ok is False:
+                refs = []
+            entry = fetch_log.get(pdf_id, {}) if refs else {}
+            doc.update(
+                followup_status=final.followup_status, selected_source=final.selected_source,
+                selected_osf_id=final.selected_osf_id, selected_doi=final.selected_doi,
+                selected_public_date=final.selected_public_date, retrieval_method=method,
+                pdf_route=entry.get("route", ""), pdf_version_check=entry.get("version_check", ""),
+                document_sha256=entry.get("pdf_sha256", ""),
+                grobid_digest=grobid.get(pdf_id, {}).get("grobid_digest", "") if entry else "",
+                grobid_problem=grobid_problem, followup_ref_count=len(refs),
+                bibliography_complete=final.followup_status == "confirmed_unchanged" or complete(refs),
+                fallback_preprint_status=fb_status, fallback_preprint_osf_id=final.fallback_preprint_osf_id,
+                fallback_ref_count=len(fb_refs), selection_reason=final.selection_reason,
+            )
+            doc_rows.append(doc)
+            ref_rows += [{"osf_id": oid, "base_osf_id": row["base_osf_id"], "phase": "followup", **r} for r in refs]
+            fallback_rows += [{"osf_id": oid, "base_osf_id": row["base_osf_id"], "phase": "followup_fallback", **r} for r in fb_refs]
             if idx % 10 == 0 or idx == len(eligible_rows):
-                print(f"  [extract] Processed {idx}/{len(eligible_rows)} preprints (refs so far={len(ref_rows)})")
-
-            final = classify_followup_document(
-                baseline_osf_id=oid,
-                baseline_date_created=row.get("date_created", ""),
-                baseline_file_sha256="",
-                cutoff_utc=cutoff_utc,
-                osf_check_ok=bool(osf_meta.get("osf_check_ok")),
-                osf_whole_preprint_withdrawn=bool(osf_meta.get("whole_preprint_withdrawn")),
-                osf_versions=versions,
-                crossref_check_ok=bool(cr_meta.get("crossref_check_ok")),
-                confirmed_vor_doi=vor_doi,
-                confirmed_vor_earliest_date=vor_date,
-                vor_parse_ok=vor_parse_ok,
-                updated_preprint_parse_ok=upd_parse_ok,
-            )
-
-            bib_ok = (
-                final.followup_status == "confirmed_unchanged"
-                or bibliography_completeness_ok(baseline_ref_count=baseline_refs_n, followup_ref_count=len(selected_refs))
-            )
-
-            doc_rows.append(
-                {
-                    "osf_id": oid,
-                    "base_osf_id": base_id,
-                    "followup_status": final.followup_status,
-                    "selected_source": final.selected_source,
-                    "selected_osf_id": final.selected_osf_id,
-                    "selected_doi": final.selected_doi,
-                    "selected_public_date": final.selected_public_date,
-                    "retrieval_method": retrieval_method,
-                    "document_sha256": doc_hash,
-                    "followup_ref_count": len(selected_refs),
-                    "bibliography_complete": bib_ok,
-                    "fallback_preprint_status": fb_status,
-                    "fallback_preprint_osf_id": final.fallback_preprint_osf_id,
-                    "fallback_ref_count": len(fb_refs),
-                    "selection_reason": final.selection_reason,
-                }
-            )
-
-            for r in selected_refs:
-                ref_rows.append({"osf_id": oid, "base_osf_id": base_id, "phase": "followup", **r})
-            for r in fb_refs:
-                fallback_ref_rows.append({"osf_id": oid, "base_osf_id": base_id, "phase": "followup_fallback", **r})
+                print(f"  [extract] {idx}/{len(eligible_rows)} (references so far: {len(ref_rows)})", flush=True)
     finally:
         if augmenter is not None:
             augmenter.close()
@@ -921,17 +859,17 @@ def stage_extract(
     _write_csv(
         out_dir / "followup_documents.csv",
         [
-            "osf_id", "base_osf_id", "followup_status", "selected_source", "selected_osf_id",
-            "selected_doi", "selected_public_date", "retrieval_method", "document_sha256",
-            "followup_ref_count", "bibliography_complete", "fallback_preprint_status",
+            "osf_id", "base_osf_id", "followup_status", "selected_source", "selected_osf_id", "selected_doi",
+            "selected_public_date", "retrieval_method", "pdf_route", "pdf_version_check", "document_sha256", "grobid_digest",
+            "grobid_problem", "followup_ref_count", "bibliography_complete", "fallback_preprint_status",
             "fallback_preprint_osf_id", "fallback_ref_count", "selection_reason",
         ],
         doc_rows,
     )
     ref_fields = ["osf_id", "base_osf_id", "phase", "ref_id", "doi", "doi_source", "title", "journal", "year", "raw_citation"]
     _write_csv(out_dir / "followup_references.csv", ref_fields, ref_rows)
-    _write_csv(out_dir / "followup_fallback_references.csv", ref_fields, fallback_ref_rows)
-    print(f"[extract] Wrote {len(doc_rows)} followup_documents and {len(ref_rows)} followup_references to {out_dir}")
+    _write_csv(out_dir / "followup_fallback_references.csv", ref_fields, fallback_rows)
+    print(f"[extract] Wrote {len(doc_rows)} documents and {len(ref_rows)} references to {out_dir}")
 
 
 def stage_build_drop_review(*, baseline_dir: Path, out_dir: Path) -> None:
@@ -1002,12 +940,16 @@ def stage_build_drop_review(*, baseline_dir: Path, out_dir: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="FLoRA-Notify follow-up extraction (run on 8 March 2027).")
-    parser.add_argument("--stage", required=True, choices=["metadata", "extract", "build-drop-review"])
+    parser.add_argument("--stage", required=True, choices=["metadata", "fetch", "grobid", "extract", "build-drop-review"])
     parser.add_argument("--env-file", type=Path, default=DEFAULT_NOTIFIER_ENV)
     parser.add_argument("--config", type=Path, default=REPO_ROOT / "config" / "analysis_config.json")
     parser.add_argument("--baseline-dir", type=Path, default=REPO_ROOT / "data" / "baseline")
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "data" / "followup")
-    parser.add_argument("--grobid-url", type=str, default="", help="Override GROBID URL (default: localhost:8070 or env GROBID_URL)")
+    parser.add_argument("--grobid-backend", choices=["actions", "local"], default="actions")
+    parser.add_argument("--grobid-url", type=str, default="http://localhost:8070", help="Server for --grobid-backend local")
+    parser.add_argument("--vor-browser", action="store_true",
+                        help="Also try publisher pages through the signed-in Chrome for published versions (fetch stage)")
+    parser.add_argument("--max-browser", type=int, default=30, help="Browser fetches per run (library licences limit bulk downloads)")
     parser.add_argument("--sample-n", type=int, default=0, help="Deterministic random sample size for dry-run testing")
     parser.add_argument("--sample-seed", type=int, default=42)
     parser.add_argument("--sample-ids-file", type=Path, default=None, help="Optional newline-delimited osf_id list")
@@ -1025,7 +967,6 @@ def main() -> None:
 
     mailto = os.getenv("CROSSREF_MAILTO") or os.getenv("OPENALEX_MAILTO") or ""
     osf_token = os.getenv("OSF_API_TOKEN", "")
-    grobid_url = args.grobid_url or os.getenv("GROBID_URL", "http://localhost:8070")
     cohort_rows = _load_csv(args.baseline_dir / "cohort.csv")
     eligible_rows = _select_eligible_rows(
         cohort_rows,
@@ -1043,16 +984,21 @@ def main() -> None:
             osf_token=osf_token,
             workers=args.workers,
         )
+    elif args.stage == "fetch":
+        stage_fetch(
+            eligible_rows=eligible_rows, out_dir=args.out_dir, cutoff_utc=cutoff_utc, mailto=mailto, osf_token=osf_token,
+            require_reviewed=args.require_reviewed, browser=args.vor_browser, max_browser=args.max_browser,
+        )
+    elif args.stage == "grobid":
+        pdf_dir, tei_dir = args.out_dir / "work" / "pdfs", args.out_dir / "work" / "tei"
+        if args.grobid_backend == "local":
+            fulltext.run_local_grobid(pdf_dir, tei_dir, args.grobid_url)
+        else:
+            fulltext.run_my_grobid(pdf_dir, tei_dir)
     elif args.stage == "extract":
         stage_extract(
-            eligible_rows=eligible_rows,
-            out_dir=args.out_dir,
-            cutoff_utc=cutoff_utc,
-            mailto=mailto,
-            osf_token=osf_token,
-            grobid_url=grobid_url,
-            require_reviewed=args.require_reviewed,
-            skip_doi_augment=args.skip_doi_augment,
+            eligible_rows=eligible_rows, out_dir=args.out_dir, cutoff_utc=cutoff_utc, mailto=mailto,
+            require_reviewed=args.require_reviewed, skip_doi_augment=args.skip_doi_augment,
         )
     elif args.stage == "build-drop-review":
         stage_build_drop_review(baseline_dir=args.baseline_dir, out_dir=args.out_dir)

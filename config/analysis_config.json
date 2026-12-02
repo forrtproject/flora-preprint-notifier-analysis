@@ -19,7 +19,17 @@
     "postprint_date_rule": "earliest_public_online_date",
     "withdrawn_baseline_with_public_sibling": "include_latest_public_sibling",
     "vor_inaccessible_primary": "missing_na",
-    "vor_inaccessible_sensitivity": "updated_preprint_fallback"
+    "vor_inaccessible_sensitivity": "updated_preprint_fallback",
+    "vor_reference_source_order": [
+      "published_pdf_grobid",
+      "crossref_reference_deposit"
+    ],
+    "vor_reference_source_sensitivity": "exclude_crossref_reference_deposit",
+    "vor_candidate_sources": [
+      "osf_linked_doi",
+      "crossref_title_author",
+      "openalex_merged_record"
+    ]
   },
   "statistical_analysis": {
     "primary_vcov": "clubSandwich_CR2",

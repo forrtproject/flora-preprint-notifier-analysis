@@ -142,7 +142,12 @@ for (i in seq_len(n_elig)) {
     selected_osf_id = ifelse(st %in% c("updated_preprint", "confirmed_unchanged"), oid, ""),
     selected_doi = ifelse(st %in% c("version_of_record", "vor_inaccessible"), paste0("10.9999/vor.", i), ""),
     selected_public_date = ifelse(st %in% c("version_of_record", "updated_preprint"), "2027-02-15", ""),
-    retrieval_method = st,
+    retrieval_method = case_when(
+      st == "version_of_record" ~ ifelse(i %% 3 == 0, "crossref_reference_deposit", "vor_pdf_grobid"),
+      st == "updated_preprint" ~ "osf_grobid",
+      st == "vor_inaccessible" ~ "inaccessible",
+      TRUE ~ ""
+    ),
     document_sha256 = "",
     followup_ref_count = ifelse(st %in% c("version_of_record", "updated_preprint"), 40L, 0L),
     bibliography_complete = st %in% c("version_of_record", "updated_preprint", "confirmed_unchanged"),
@@ -203,6 +208,11 @@ stopifnot(p$rr_lo > 0, p$rr_hi > p$rr_lo)
 stopifnot(abs(p$rd_pp - hc1$rd_pp) < 1e-8)  # Point estimates must match identically across CR2 and HC1!
 stopifnot(all(is.na(ds$improved[ds$followup_status %in% c("vor_inaccessible", "retrieval_or_parse_failed")])))
 stopifnot(all(ds$improved[ds$followup_status == "confirmed_unchanged"] == 0L))
+
+# Verify the GROBID-only sensitivity drops exactly the preprints read from Crossref deposits
+nd <- res |> filter(analysis == "sensitivity_exclude_crossref_deposited_references")
+n_deposit <- sum(ds$retrieval_method %in% "crossref_reference_deposit" & !is.na(ds$improved) & !ds$post_allocation_followup_excluded)
+stopifnot(n_deposit > 0, nd$n == p$n - n_deposit)
 
 # Verify Manski bounds bracket primary RD
 mlo <- res |> filter(analysis == "sensitivity_manski_lower_bound")
