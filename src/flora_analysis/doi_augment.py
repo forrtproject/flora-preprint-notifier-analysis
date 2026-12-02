@@ -73,6 +73,13 @@ def extract_year(raw_citation: str, parsed_year: Any = None) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+def could_be_same_title(a: str, b: str) -> bool:
+    """Generous on purpose: punctuation varies between registries, and acceptance needs 90 later on."""
+    spaced = [" ".join(re.sub(r"[^\w]+", " ", x.lower()).split()) for x in (a, b)]
+    joined = [_ascii_norm(x) for x in (a, b)]
+    return max(fuzz.token_set_ratio(*spaced), fuzz.token_set_ratio(*joined)) >= 65
+
+
 class LocalSqliteCache:
     """Thread-safe local SQLite JSON cache for HTTP API lookups."""
 
@@ -512,8 +519,7 @@ class LocalDoiAugmenter:
         raw_cands = self._query_crossref_biblio(raw_citation) if raw_citation else []
         if title:
             struct_cands = self._query_crossref_structured(title=title, year=year, journal=journal, authors=authors)
-            relevant = target_titles is None or any(
-                fuzz.token_set_ratio(_ascii_norm(title), _ascii_norm(t)) >= 75 for t in target_titles)
+            relevant = target_titles is None or any(could_be_same_title(title, t) for t in target_titles)
             oa_cands = self._query_openalex(title=title, year=year) if relevant else []
             return self._score_parsed_candidates(
                 title=title,
