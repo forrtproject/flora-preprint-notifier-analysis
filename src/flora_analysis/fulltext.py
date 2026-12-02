@@ -98,7 +98,9 @@ def classify_vor_text(front: str, *, vor_doi: str, journal: str = "") -> str:
 
 
 def classify_vor_pdf(path: Path, *, vor_doi: str, journal: str = "") -> str:
-    return classify_vor_text(pdf_text(path, 1, 2), vor_doi=vor_doi, journal=journal)
+    check = classify_vor_text(pdf_text(path, 1, 2), vor_doi=vor_doi, journal=journal)
+    # Conference abstracts share title and authors with the preprint but are not its published version
+    return "short_document" if check == "published" and not pdf_text(path, 4, 4).strip() else check
 
 
 # ---------- published versions ----------

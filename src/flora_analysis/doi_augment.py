@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import random
 import re
 import sqlite3
 import threading
@@ -119,6 +121,13 @@ class LocalDoiAugmenter:
         self.mailto = mailto.strip()
         self.timeout = timeout
         self._local = threading.local()
+        self._crossref_slots = threading.Semaphore(3)  # Crossref's polite-pool concurrency limit
+        self._openalex_key = os.getenv("OPENALEX_API_KEY", "")
+        self.failed_lookups = 0  # outages and rate limits; callers must not treat these as "no DOI"
+
+    def _failed(self) -> None:
+        with self.cache._lock:
+            self.failed_lookups += 1
 
     def _sess(self) -> requests.Session:
         s = getattr(self._local, "session", None)
@@ -129,11 +138,18 @@ class LocalDoiAugmenter:
             self._local.session = s
         return s
 
+    def _get(self, url: str, **kw: Any) -> requests.Response:
+        if "api.crossref.org" in url:
+            with self._crossref_slots:
+                return self._sess().get(url, timeout=self.timeout, **kw)
+        return self._sess().get(url, timeout=self.timeout, **kw)
+
     def _get_json(self, url: str, *, params: Optional[Dict[str, Any]] = None, headers: Optional[Dict[str, str]] = None) -> Tuple[int, Any]:
-        sess = self._sess()
-        for attempt in range(1, 4):
+        """Status 0 means the service could not be reached, refused us or stayed rate-limited."""
+        for attempt in range(1, 7):
+            wait = min(60.0, 1.5 * 2 ** (attempt - 1))
             try:
-                resp = sess.get(url, params=params, headers=headers, timeout=self.timeout)
+                resp = self._get(url, params=params, headers=headers)
                 if resp.status_code == 200:
                     try:
                         return 200, resp.json()
@@ -141,12 +157,18 @@ class LocalDoiAugmenter:
                         return 200, resp.text
                 if resp.status_code in (404, 410):
                     return resp.status_code, None
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(min(8.0, 0.8 * (2 ** (attempt - 1))))
-                    continue
-                return resp.status_code, None
+                if resp.status_code in (401, 403):
+                    break
+                if resp.status_code not in (429, 500, 502, 503, 504):
+                    return resp.status_code, None
+                retry_after = resp.headers.get("Retry-After", "")
+                if retry_after.isdigit():
+                    wait = min(60.0, float(retry_after))
             except requests.RequestException:
-                time.sleep(min(6.0, 0.8 * (2 ** (attempt - 1))))
+                pass
+            if attempt < 6:
+                time.sleep(wait * (0.75 + 0.5 * random.random()))
+        self._failed()
         return 0, None
 
     def doi_resolves(self, doi: str) -> bool:
@@ -175,25 +197,33 @@ class LocalDoiAugmenter:
         hit, val = self.cache.get(key)
         if hit:
             return str(val or "")
-        sess = self._sess()
-        apa = ""
-        for attempt in range(1, 3):
+        for attempt in range(1, 5):
             try:
-                resp = sess.get(
-                    f"https://doi.org/{norm}",
-                    headers={"Accept": "text/x-bibliography; style=apa"},
-                    timeout=self.timeout,
-                    allow_redirects=True,
-                )
-                if resp.status_code == 200 and resp.text.strip():
-                    apa = " ".join(resp.text.split())
-                    break
-                if resp.status_code in (404, 406):
-                    break
+                resp = self._get(f"https://doi.org/{norm}", headers={"Accept": "text/x-bibliography; style=apa"})
+                if resp.status_code == 200 or 400 <= resp.status_code < 500 and resp.status_code not in (401, 403, 408, 429):
+                    apa = " ".join(resp.text.split()) if resp.status_code == 200 else ""
+                    self.cache.put(key, apa)
+                    return apa
             except requests.RequestException:
-                time.sleep(0.5 * attempt)
-        self.cache.put(key, apa)
-        return apa
+                pass
+            if attempt < 4:
+                time.sleep(1.5 * 2 ** (attempt - 1))
+        self._failed()
+        return ""
+
+    def fetch_title(self, doi: str) -> str:
+        """Registered title of any DOI ("" if none), across registration agencies."""
+        norm = normalize_doi(doi)
+        key = _make_key("csl_title", norm)
+        hit, val = self.cache.get(key)
+        if hit:
+            return str(val or "")
+        status, data = self._get_json(f"https://doi.org/{norm}", headers={"Accept": "application/vnd.citationstyles.csl+json"})
+        title = data.get("title") if status == 200 and isinstance(data, Mapping) else ""
+        title = str((title[0] if title else "") if isinstance(title, list) else title or "")
+        if status:
+            self.cache.put(key, title)
+        return title
 
     def _query_crossref_biblio(self, raw_citation: str) -> List[Dict[str, Any]]:
         key = _make_key("cr_biblio", raw_citation.strip())
@@ -249,6 +279,8 @@ class LocalDoiAugmenter:
             params: Dict[str, Any] = {"filter": filt, "per-page": 5}
             if self.mailto:
                 params["mailto"] = self.mailto
+            if self._openalex_key:
+                params["api_key"] = self._openalex_key
             status, data = self._get_json("https://api.openalex.org/works", params=params)
             results = (data.get("results") or []) if status == 200 and isinstance(data, Mapping) else []
             compact = [self._compact_openalex_item(x) for x in results]
@@ -431,8 +463,13 @@ class LocalDoiAugmenter:
             return best_doi, "multi_method_unparsed"
         return "", ""
 
-    def resolve_reference(self, ref: Mapping[str, Any]) -> Tuple[str, str]:
-        """Return ``(resolved_doi, doi_source)`` for one parsed reference dict."""
+    def resolve_reference(self, ref: Mapping[str, Any], target_titles: Optional[Sequence[str]] = None) -> Tuple[str, str]:
+        """Return ``(resolved_doi, doi_source)`` for one parsed reference dict.
+
+        OpenAlex title searches are metered. With ``target_titles`` they are limited to references
+        whose title resembles one of them: a candidate needs a title match of at least 90 to be
+        accepted below, so the other references could not resolve to a target anyway.
+        """
         tei_doi = normalize_doi(ref.get("doi"))
         doi_src_in = str(ref.get("doi_source") or "").strip()
         # Publisher-deposited Crossref reference DOIs come straight from Crossref's registry
@@ -475,7 +512,9 @@ class LocalDoiAugmenter:
         raw_cands = self._query_crossref_biblio(raw_citation) if raw_citation else []
         if title:
             struct_cands = self._query_crossref_structured(title=title, year=year, journal=journal, authors=authors)
-            oa_cands = self._query_openalex(title=title, year=year)
+            relevant = target_titles is None or any(
+                fuzz.token_set_ratio(_ascii_norm(title), _ascii_norm(t)) >= 75 for t in target_titles)
+            oa_cands = self._query_openalex(title=title, year=year) if relevant else []
             return self._score_parsed_candidates(
                 title=title,
                 year=year,
@@ -489,17 +528,18 @@ class LocalDoiAugmenter:
         return "", ""
 
     def augment_references(
-        self, refs: List[Dict[str, Any]], *, max_workers: int = 8
+        self, refs: List[Dict[str, Any]], *, target_titles: Optional[Sequence[str]] = None, max_workers: int = 8
     ) -> List[Dict[str, Any]]:
         """Resolve and augment DOIs in-place (returning a new list) for a document's reference list."""
         out = [dict(r) for r in refs]
         with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
-            futs = {pool.submit(self.resolve_reference, r): idx for idx, r in enumerate(out)}
+            futs = {pool.submit(self.resolve_reference, r, target_titles): idx for idx, r in enumerate(out)}
             for fut in as_completed(futs):
                 idx = futs[fut]
                 try:
                     doi, src = fut.result()
                 except Exception:
+                    self._failed()
                     doi, src = "", ""
                 out[idx]["doi"] = doi
                 out[idx]["doi_source"] = src

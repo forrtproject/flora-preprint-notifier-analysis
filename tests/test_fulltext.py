@@ -42,6 +42,14 @@ def test_unmarked_text_is_unknown():
     assert check("A study of reading. Jane Doe, University of X") == "unknown"
 
 
+def test_conference_abstract_goes_to_review(monkeypatch, tmp_path):
+    front = f"{JOURNAL} © 2026 https://doi.org/{DOI}"
+    monkeypatch.setattr(fulltext, "pdf_text", lambda path, first, last: front if first == 1 else "")
+    assert fulltext.classify_vor_pdf(tmp_path / "x.pdf", vor_doi=DOI, journal=JOURNAL) == "short_document"
+    monkeypatch.setattr(fulltext, "pdf_text", lambda path, first, last: front)
+    assert fulltext.classify_vor_pdf(tmp_path / "x.pdf", vor_doi=DOI, journal=JOURNAL) == "published"
+
+
 def test_missing_results_stop_the_grobid_stage(tmp_path, monkeypatch):
     pdfs, tei = tmp_path / "pdfs", tmp_path / "tei"
     pdfs.mkdir(), tei.mkdir()

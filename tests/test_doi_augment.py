@@ -63,3 +63,35 @@ def test_tei_vs_raw_conflict_prefers_unambiguous_raw_and_scores_candidates(tmp_p
     assert doi3 == "10.1037/h0054651"
     assert src3 == "crossref_deposit"
     aug.close()
+
+
+def test_outage_is_counted_and_never_cached_as_no_doi(tmp_path: Path, monkeypatch):
+    class Resp:
+        status_code, text, headers = 429, "", {}
+
+    monkeypatch.setattr("flora_analysis.doi_augment.time.sleep", lambda s: None)
+    aug = LocalDoiAugmenter(cache_path=tmp_path / "cache.sqlite")
+    aug._get = lambda url, **kw: Resp()  # type: ignore[method-assign]
+    assert aug.doi_resolves("10.1000/x") is False and aug.fetch_apa_citation("10.1000/x") == ""
+    assert aug.failed_lookups == 2
+    Resp.status_code, Resp.text = 200, "Smith (2020). Title."
+    Resp.json = lambda self: {"responseCode": 1}
+    assert aug.doi_resolves("10.1000/x") is True
+    assert aug.fetch_apa_citation("10.1000/x") == "Smith (2020). Title."
+    assert aug.failed_lookups == 2
+
+
+def test_openalex_is_searched_only_for_references_that_could_be_a_target(tmp_path: Path):
+    aug = LocalDoiAugmenter(cache_path=tmp_path / "cache.sqlite")
+    searched = []
+    aug._query_crossref_biblio = aug._query_crossref_structured = lambda *a, **k: []  # type: ignore[method-assign]
+    aug._query_openalex = lambda *, title, year: searched.append(title) or []  # type: ignore[method-assign]
+    refs = [{"title": t, "raw_citation": f"Doe (1999). {t}."} for t in
+            ("The chameleon effect: the perception behavior link", "Working memory and attention in ageing")]
+    target = ["The chameleon effect: The perception\u2013behavior link and social interaction"]
+    for ref in refs:
+        aug.resolve_reference(ref, target)
+    assert searched == [refs[0]["title"]]
+    for ref in refs:
+        aug.resolve_reference(ref)
+    assert len(searched) == 3

@@ -642,6 +642,8 @@ def stage_fetch(
 
     def install(src: Path, pdf_id: str) -> str:
         dest = pdfs / f"{pdf_id}.pdf"
+        if dest.exists() and fulltext.sha256(dest) == fulltext.sha256(src):
+            return fulltext.sha256(dest)
         shutil.copyfile(src, dest)
         (work / "tei" / f"{pdf_id}.tei.xml").unlink(missing_ok=True)  # never keep TEI of an earlier file
         return fulltext.sha256(dest)
@@ -674,8 +676,9 @@ def stage_fetch(
         if prev.get("status") == "ok" and prev.get("doi") == plan.vor_doi and (pdfs / f"{pdf_id}.pdf").exists() and not manual_pdf:
             return True
         # A decision about another DOI must not leave its file behind
-        (pdfs / f"{pdf_id}.pdf").unlink(missing_ok=True)
-        (work / "tei" / f"{pdf_id}.tei.xml").unlink(missing_ok=True)
+        if prev.get("doi") != plan.vor_doi or prev.get("status") != "ok":
+            (pdfs / f"{pdf_id}.pdf").unlink(missing_ok=True)
+            (work / "tei" / f"{pdf_id}.tei.xml").unlink(missing_ok=True)
 
         found = [("manual_pdf", manual_pdf)] if manual_pdf else fulltext.fetch_vor_candidates(
             session, doi=plan.vor_doi, title=plan.vor_title, mailto=mailto, scratch=work / "scratch", budget=state)
@@ -714,6 +717,9 @@ def stage_fetch(
             fetch_osf(oid, plan.versions_by_id[plan.probe.selected_osf_id])
         if i % 25 == 0 or i == len(eligible_rows):
             print(f"  [fetch] {i}/{len(eligible_rows)}", flush=True)
+    # Doubtful copies of papers since found elsewhere need no decision
+    reviews = {k: r for k, r in reviews.items()
+               if str(r.get("reviewer_decision") or "").strip() or log.get(f"{k[0]}__vor", {}).get("status") != "ok"}
     save()
     counts: Dict[str, int] = {}
     for r in log.values():
@@ -728,6 +734,7 @@ def stage_fetch(
 def stage_extract(
     *,
     eligible_rows: Sequence[Mapping[str, str]],
+    pairs: Sequence[Mapping[str, str]],
     out_dir: Path,
     cutoff_utc: dt.datetime,
     mailto: str,
@@ -742,19 +749,33 @@ def stage_extract(
     augmenter = None if skip_doi_augment else LocalDoiAugmenter(cache_path=out_dir / "cache" / "api_cache.sqlite", mailto=mailto)
     ref_cache = out_dir / "cache" / "extracted_refs"
     ref_cache.mkdir(parents=True, exist_ok=True)
+    unfinished: List[str] = []
 
-    def augmented(key: str, refs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    targets: Dict[str, set] = {}
+    for pair in pairs:
+        targets.setdefault(pair["osf_id"], set()).update(
+            d for d in (normalize_doi(pair["original_doi"]), normalize_doi(pair["replication_doi"])) if d)
+
+    def target_titles(oid: str) -> Optional[List[str]]:
+        titles = [augmenter.fetch_title(d) for d in sorted(targets.get(oid, ()))]
+        return titles if all(titles) else None  # with a title missing, search for every reference
+
+    def augmented(key: str, oid: str, refs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Augment once per distinct input list, so a new file can never reuse an old result."""
         digest = hashlib.sha256(json.dumps(refs, sort_keys=True).encode()).hexdigest()[:16]
         path = ref_cache / f"{key}__{digest}.json"
         if path.exists():
             return json.loads(path.read_text(encoding="utf-8"))
         if augmenter is not None:
-            refs = augmenter.augment_references(refs)
-            path.write_text(json.dumps(refs), encoding="utf-8")
+            before = augmenter.failed_lookups
+            refs = augmenter.augment_references(refs, target_titles=target_titles(oid))
+            if augmenter.failed_lookups > before:
+                unfinished.append(key)  # an outage must not be recorded as "no DOI"
+            else:
+                path.write_text(json.dumps(refs), encoding="utf-8")
         return refs
 
-    def from_tei(pdf_id: str) -> Tuple[List[Dict[str, Any]], str]:
+    def from_tei(oid: str, pdf_id: str) -> Tuple[List[Dict[str, Any]], str]:
         """References and, if there are none, the step that failed."""
         tei, entry = tei_dir / f"{pdf_id}.tei.xml", fetch_log.get(pdf_id, {})
         if entry.get("status") != "ok":
@@ -765,7 +786,7 @@ def stage_extract(
         if res.get("pdf_sha256") and res["pdf_sha256"] != entry.get("pdf_sha256"):
             return [], "grobid_stale"
         refs = parse_tei_references_xml(tei)
-        return (augmented(pdf_id, refs), "") if refs else ([], "grobid_no_references")
+        return (augmented(pdf_id, oid, refs), "") if refs else ([], "grobid_no_references")
 
     def from_crossref(oid: str, doi: str) -> List[Dict[str, Any]]:
         st, data, _ = _get_json_with_retry(session, f"{CROSSREF_API_BASE}/{quote(doi, safe='/')}")
@@ -783,7 +804,7 @@ def stage_extract(
             }
             for i, r in enumerate(deposited, start=1)
         ]
-        return augmented(f"{oid}__crossref", refs) if refs else []
+        return augmented(f"{oid}__crossref", oid, refs) if refs else []
 
     doc_rows: List[Dict[str, Any]] = []
     ref_rows: List[Dict[str, Any]] = []
@@ -809,7 +830,7 @@ def stage_extract(
             method = fb_status = pdf_id = grobid_problem = ""
             if plan.probe.followup_status == "version_of_record":
                 pdf_id = f"{oid}__vor"
-                refs, grobid_problem = from_tei(pdf_id)
+                refs, grobid_problem = from_tei(oid, pdf_id)
                 if refs and not complete(refs):
                     grobid_problem = f"incomplete_grobid_list_{len(refs)}"
                 if not grobid_problem:
@@ -820,12 +841,12 @@ def stage_extract(
                 vor_ok = method != "inaccessible"
                 fb = plan.probe.fallback_preprint_osf_id
                 if not vor_ok and fb in plan.versions_by_id:
-                    fb_refs, _ = from_tei(fb)
+                    fb_refs, _ = from_tei(oid, fb)
                     fb_status = "updated_preprint_parsed" if complete(fb_refs) else "updated_preprint_parse_failed"
                     fb_refs = fb_refs if complete(fb_refs) else []
             elif plan.probe.followup_status == "updated_preprint":
                 pdf_id = plan.probe.selected_osf_id
-                refs, grobid_problem = from_tei(pdf_id)
+                refs, grobid_problem = from_tei(oid, pdf_id)
                 upd_ok = complete(refs)
                 if refs and not upd_ok:
                     grobid_problem = f"incomplete_grobid_list_{len(refs)}"
@@ -855,6 +876,9 @@ def stage_extract(
     finally:
         if augmenter is not None:
             augmenter.close()
+    if unfinished:
+        raise SystemExit(f"DOI lookups failed for {len(unfinished)} documents ({', '.join(unfinished[:5])} ...); "
+                         "nothing written. Rerun --stage extract; finished lookups are kept")
 
     _write_csv(
         out_dir / "followup_documents.csv",
@@ -997,7 +1021,8 @@ def main() -> None:
             fulltext.run_my_grobid(pdf_dir, tei_dir)
     elif args.stage == "extract":
         stage_extract(
-            eligible_rows=eligible_rows, out_dir=args.out_dir, cutoff_utc=cutoff_utc, mailto=mailto,
+            eligible_rows=eligible_rows, pairs=_load_csv(args.baseline_dir / "baseline_pairs.csv"),
+            out_dir=args.out_dir, cutoff_utc=cutoff_utc, mailto=mailto,
             require_reviewed=args.require_reviewed, skip_doi_augment=args.skip_doi_augment,
         )
     elif args.stage == "build-drop-review":
