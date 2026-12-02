@@ -19,6 +19,15 @@ def test_preprint_is_not_published_even_if_it_names_the_journal():
     assert check(f"PsyArXiv preprint. Submitted for publication to {JOURNAL}. © The authors") == "preprint"
 
 
+def test_preprint_that_links_to_the_published_version_goes_to_review():
+    assert check(f"PsyArXiv preprint. Published in {JOURNAL}, https://doi.org/{DOI} © The authors") == "unknown"
+
+
+def test_letter_spaced_running_head_counts_but_one_word_journals_do_not():
+    assert check("J o u r n a l of Educational Psych ology  Copyright © 2026") == "published"
+    assert classify_vor_text("How emotion works. © 2026 The authors", vor_doi=DOI, journal="Emotion") == "unknown"
+
+
 def test_accepted_manuscript_is_not_published():
     assert check(f"Accepted manuscript, {JOURNAL}, https://doi.org/{DOI} © 2026 APA") == "accepted_manuscript"
     assert check(f"Journal Pre-proof {JOURNAL} {DOI} © 2026 Elsevier. Received 1 May, accepted 2 June") == "accepted_manuscript"

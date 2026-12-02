@@ -948,7 +948,7 @@ def main() -> None:
     parser.add_argument("--grobid-backend", choices=["actions", "local"], default="actions")
     parser.add_argument("--grobid-url", type=str, default="http://localhost:8070", help="Server for --grobid-backend local")
     parser.add_argument("--vor-browser", action="store_true",
-                        help="Also try publisher pages through the signed-in Chrome for published versions (fetch stage)")
+                        help="Let download-paper use the running, signed-in Chrome, through OpenCode browse only")
     parser.add_argument("--max-browser", type=int, default=30, help="Browser fetches per run (library licences limit bulk downloads)")
     parser.add_argument("--sample-n", type=int, default=0, help="Deterministic random sample size for dry-run testing")
     parser.add_argument("--sample-seed", type=int, default=42)

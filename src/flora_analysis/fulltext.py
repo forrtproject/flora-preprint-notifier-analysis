@@ -80,17 +80,18 @@ def classify_vor_text(front: str, *, vor_doi: str, journal: str = "") -> str:
     squeezed = re.sub(r"\s+", "", front).lower()
     has_doi = bool(vor_doi) and re.sub(r"\s+", "", vor_doi).lower() in squeezed
     norm = lambda s: " ".join(re.sub(r"[^\w]+", " ", s.lower().replace("&amp;", "&").replace("&", "and")).split())
-    has_journal = bool(journal) and norm(journal) in norm(front)
+    # Running heads are often letter-spaced, so spaces are ignored; one-word titles ("Emotion") are ordinary words
+    has_journal = len(norm(journal).split()) >= 2 and norm(journal).replace(" ", "") in norm(front).replace(" ", "")
     has_published_mark = bool(_PUBLISHED.search(front))
     if _ACCEPTED.search(front):
         # "accepted for publication" also appears in history lines of typeset articles
         return "published" if has_doi and has_journal and has_published_mark and not _PREPRINT.search(front) \
             and not re.search(r"manuscript|copy of record|pre-?proof|post-?print", _ACCEPTED.search(front)[0], re.I) \
             else "accepted_manuscript"
+    if _PREPRINT.search(front):
+        return "unknown" if has_doi else "preprint"  # a preprint may cite its published version, and vice versa
     if has_doi and (has_published_mark or has_journal):
         return "published"
-    if _PREPRINT.search(front):
-        return "preprint"
     if has_journal and has_published_mark:
         return "published"
     return "unknown"
@@ -111,9 +112,9 @@ def unpaywall_published_urls(session: requests.Session, doi: str, mailto: str) -
     return [l["url_for_pdf"] for l in locs if l.get("url_for_pdf") and l.get("version") == "publishedVersion"]
 
 
-def download_paper_cmd(script: str = "download_paper.py") -> Optional[Path]:
+def download_paper_cmd() -> Optional[Path]:
     """The download-paper skill; set DOWNLOAD_PAPER_DIR if it lives elsewhere."""
-    p = Path(os.getenv("DOWNLOAD_PAPER_DIR") or Path.home() / ".claude/skills/download-paper") / script
+    p = Path(os.getenv("DOWNLOAD_PAPER_DIR") or Path.home() / ".claude/skills/download-paper") / "download_paper.py"
     return p if p.exists() else None
 
 
@@ -127,27 +128,21 @@ def fetch_vor_candidates(session: requests.Session, *, doi: str, title: str, mai
             if download(session, url, dest, attempts=2)[0] and is_pdf(dest):
                 yield "unpaywall_published", dest
     if cmd := download_paper_cmd():
+        args = [str(cmd), "--doi", doi, "--title", title]
+        if budget.get("browser_left", 0) > 0:
+            budget["browser_left"] -= 1
+        else:
+            args.append("--no-browser")
         try:
-            p = subprocess.run([str(cmd), "--doi", doi, "--title", title, "--no-browser"],
-                               capture_output=True, text=True, timeout=600)
+            # The skill may only drive Chrome through OpenCode browse, never its AppleScript fallback
+            p = subprocess.run(args, capture_output=True, text=True, timeout=900,
+                               env={**os.environ, "DOWNLOAD_PAPER_BACKEND": "browse"})
             out = Path(p.stdout.strip().splitlines()[-1]) if p.returncode == 0 and p.stdout.strip() else None
+            (scratch / f"{stem}__download_paper.log").write_text(p.stderr)
         except (subprocess.TimeoutExpired, OSError):
             out = None
         if out and is_pdf(out):
             yield "download_paper", out
-    if budget.get("browser_left", 0) > 0 and (cmd := download_paper_cmd("chrome_cdp_download.py")):
-        budget["browser_left"] -= 1
-        # --no-verify skips the shared caches, which may hold the preprint under this DOI;
-        # identity and version are both checked by classify_vor_pdf
-        out_dir = scratch / f"{stem}__chrome"
-        try:
-            subprocess.run([str(cmd), "--doi", doi, "--title", title, "--out", str(out_dir), "--no-verify"],
-                           capture_output=True, text=True, timeout=600)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-        for path in sorted(out_dir.glob("*.pdf")):
-            if is_pdf(path):
-                yield "institution_browser", path
 
 
 def convert_to_pdf(src: Path, dest: Path) -> bool:
