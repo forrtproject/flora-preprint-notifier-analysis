@@ -18,6 +18,7 @@
     "deduplicate_base_osf_id": true,
     "postprint_date_rule": "earliest_public_online_date",
     "exclude_published_on_or_before_allocation_both_arms": true,
+    "openalex_search_scope": "references_resembling_a_target_title",
     "withdrawn_baseline_with_public_sibling": "include_latest_public_sibling",
     "vor_inaccessible_primary": "missing_na",
     "vor_inaccessible_sensitivity": "updated_preprint_fallback",
