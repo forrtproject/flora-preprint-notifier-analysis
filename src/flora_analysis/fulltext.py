@@ -133,6 +133,7 @@ def fetch_vor_candidates(session: requests.Session, *, doi: str, title: str, mai
         args = [str(cmd), "--doi", doi, "--title", title]
         if budget.get("browser_left", 0) > 0:
             budget["browser_left"] -= 1
+            args += ["--wait", "120"]  # seconds for a person at a sign-in or bot check
         else:
             args.append("--no-browser")
         try:
