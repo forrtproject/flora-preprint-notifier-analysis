@@ -29,7 +29,6 @@ import re
 import shutil
 import sys
 import time
-import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,7 +49,7 @@ from flora_analysis.common import (  # noqa: E402
     normalize_doi,
     parse_iso_datetime,
 )
-from flora_analysis.doi_augment import LocalDoiAugmenter  # noqa: E402
+from flora_analysis.production_refs import ProductionReferences  # noqa: E402
 from flora_analysis import fulltext  # noqa: E402
 from flora_analysis.vor_matching import (  # noqa: E402
     VOR_TYPES,
@@ -67,7 +66,6 @@ from flora_analysis.followup_logic import (  # noqa: E402
 DEFAULT_NOTIFIER_ENV = REPO_ROOT.parent / "flora_preprint_notifier" / ".env"
 OSF_API_BASE = "https://api.osf.io/v2"
 CROSSREF_API_BASE = "https://api.crossref.org/works"
-TEI_NS = {"tei": "http://www.tei-c.org/ns/1.0"}
 
 
 def _session(mailto: str, osf_token: str = "") -> requests.Session:
@@ -310,50 +308,6 @@ def fetch_vor_candidates_metadata(
     return out
 
 
-def parse_tei_references_xml(tei_xml_path: Path) -> List[Dict[str, Any]]:
-    """Parse structured & raw references from a GROBID TEI XML file (no DB side effects)."""
-    tree = ET.parse(tei_xml_path)
-    root = tree.getroot()
-    refs: List[Dict[str, Any]] = []
-    for idx, bibl in enumerate(root.findall(".//tei:listBibl/tei:biblStruct", TEI_NS), start=1):
-        ref_id = bibl.attrib.get("{http://www.w3.org/XML/1998/namespace}id") or f"b{idx}"
-        raw_note = bibl.find("tei:note[@type='raw_reference']", TEI_NS)
-        raw_text = " ".join("".join(raw_note.itertext()).split()) if raw_note is not None else ""
-        analytic_title = bibl.find(".//tei:analytic/tei:title", TEI_NS)
-        monogr_title = bibl.find(".//tei:monogr/tei:title", TEI_NS)
-        title_el = analytic_title if analytic_title is not None else monogr_title
-        title = " ".join("".join(title_el.itertext()).split()) if title_el is not None else ""
-        journal = (
-            " ".join("".join(monogr_title.itertext()).split())
-            if (analytic_title is not None and monogr_title is not None)
-            else ""
-        )
-        authors: List[str] = []
-        for pers in bibl.findall(".//tei:author/tei:persName", TEI_NS):
-            fn = " ".join("".join(el.itertext()).strip() for el in pers.findall("tei:forename", TEI_NS))
-            sn = " ".join("".join(el.itertext()).strip() for el in pers.findall("tei:surname", TEI_NS))
-            full = " ".join(f"{fn} {sn}".split())
-            if full:
-                authors.append(full)
-        doi_el = bibl.find(".//tei:idno[@type='DOI']", TEI_NS)
-        doi = normalize_doi("".join(doi_el.itertext())) if doi_el is not None else ""
-        date_el = bibl.find(".//tei:imprint/tei:date", TEI_NS)
-        year = (date_el.attrib.get("when", "")[:4] if date_el is not None else "")
-        refs.append(
-            {
-                "ref_id": ref_id,
-                "doi": doi,
-                "doi_source": "tei" if doi else "",
-                "title": title,
-                "journal": journal,
-                "authors": authors,
-                "year": year,
-                "raw_citation": raw_text,
-            }
-        )
-    return refs
-
-
 def _load_csv(path: Path) -> List[Dict[str, str]]:
     if not path.exists():
         return []
@@ -585,6 +539,7 @@ def plan_document(row: Mapping[str, str], out_dir: Path, cutoff_utc: dt.datetime
         baseline_osf_id=row["osf_id"],
         baseline_date_created=row.get("date_created", ""),
         baseline_file_sha256="",
+        assigned_at=row.get("assigned_at", ""),
         cutoff_utc=cutoff_utc,
         osf_check_ok=bool(meta["osf"].get("osf_check_ok")),
         osf_whole_preprint_withdrawn=bool(meta["osf"].get("whole_preprint_withdrawn")),
@@ -668,12 +623,21 @@ def stage_fetch(
         if state["osf_failures"] >= 5:
             raise SystemExit("Five OSF downloads in a row failed on OSF's side; rerun --stage fetch later")
 
+    def is_baseline_file(plan: DocumentPlan, digest: str) -> bool:
+        """An "accepted manuscript" that is the baseline file itself says nothing about later changes."""
+        version = plan.versions_by_id.get(plan.args["baseline_osf_id"], {})
+        _, data, _ = _get_json_with_retry(session, str(version.get("primary_file_api_url") or ""))
+        attrs = ((data or {}).get("data") or {}).get("attributes") or {}
+        known = ((attrs.get("extra") or {}).get("hashes") or {}).get("sha256")
+        return not known or known == digest  # without a hash, leave it to the reviewer
+
     def fetch_vor(oid: str, plan: DocumentPlan) -> bool:
         pdf_id = f"{oid}__vor"
         manual = [out_dir / "manual_pdfs" / f"{n}.pdf" for n in (oid, plan.vor_doi.replace("/", "_"), plan.vor_doi.replace("/", "--"))]
         manual_pdf = next((m for m in manual if fulltext.is_pdf(m)), None)
         prev = log.get(pdf_id, {})
-        if prev.get("status") == "ok" and prev.get("doi") == plan.vor_doi and (pdfs / f"{pdf_id}.pdf").exists() and not manual_pdf:
+        settled = prev.get("version_check") != "accepted_manuscript" or not browser or prev.get("browser_tried")
+        if prev.get("status") == "ok" and prev.get("doi") == plan.vor_doi and (pdfs / f"{pdf_id}.pdf").exists() and settled and not manual_pdf:
             return True
         # A decision about another DOI must not leave its file behind
         if prev.get("doi") != plan.vor_doi or prev.get("status") != "ok":
@@ -689,6 +653,7 @@ def stage_fetch(
         found = [("manual_pdf", manual_pdf)] if manual_pdf else fulltext.fetch_vor_candidates(
             session, doi=plan.vor_doi, title=plan.vor_title, mailto=mailto, scratch=work / "scratch", browser=use_browser)
         seen: List[str] = []
+        manuscript: Optional[Tuple[str, Path]] = None
         for route, path in found:
             digest = fulltext.sha256(path)
             check = fulltext.classify_vor_pdf(path, vor_doi=plan.vor_doi, title=plan.vor_title, journal=plan.vor_journal)
@@ -698,7 +663,9 @@ def stage_fetch(
                        version_check="reviewer_accepted" if decision == "accept" else check, pdf_sha256=install(path, pdf_id))
                 return True
             seen.append(f"{route}:{check}")
-            if not decision:
+            if check == "accepted_manuscript" and decision != "reject" and not is_baseline_file(plan, digest):
+                manuscript = manuscript or (route, path)
+            elif not decision:
                 keep = held / f"{oid}__{digest[:10]}.pdf"
                 shutil.copyfile(path, keep)
                 reviews[(oid, digest)] = {
@@ -707,6 +674,10 @@ def stage_fetch(
                     "first_lines": " ".join(fulltext.pdf_text(path, 1, 1).split())[:300],
                     "reviewer_decision": "", "reviewer_notes": "",
                 }
+        if manuscript:
+            record(pdf_id, oid, "vor", "ok", doi=plan.vor_doi, route=manuscript[0], browser_tried=tried,
+                   version_check="accepted_manuscript", pdf_sha256=install(manuscript[1], pdf_id))
+            return True
         record(pdf_id, oid, "vor", "not_published_version" if seen else "not_found", doi=plan.vor_doi, browser_tried=tried,
                error="; ".join(seen), version_check=seen[-1].split(":")[1] if seen else "")
         return False
@@ -752,7 +723,9 @@ def stage_extract(
     confirmed = load_confirmed_vors(out_dir / "manual_review_vor_blinded.csv", require_reviewed=require_reviewed)
     fetch_log = {r["pdf_id"]: r for r in _load_csv(out_dir / "fetch_log.csv")}
     grobid = fulltext.load_grobid_results(tei_dir)
-    augmenter = None if skip_doi_augment else LocalDoiAugmenter(cache_path=out_dir / "cache" / "api_cache.sqlite", mailto=mailto)
+    production = ProductionReferences(cache_path=out_dir / "cache" / "production_lookups.sqlite", mailto=mailto)
+    code_version = production.version()
+    print(f"[extract] notifier code {code_version}")
     ref_cache = out_dir / "cache" / "extracted_refs"
     ref_cache.mkdir(parents=True, exist_ok=True)
     unfinished: List[str] = []
@@ -763,23 +736,25 @@ def stage_extract(
             d for d in (normalize_doi(pair["original_doi"]), normalize_doi(pair["replication_doi"])) if d)
 
     def target_titles(oid: str) -> Optional[List[str]]:
-        titles = [augmenter.fetch_title(d) for d in sorted(targets.get(oid, ()))]
+        titles = [production.title_of(d) for d in sorted(targets.get(oid, ()))]
         return titles if all(titles) else None  # with a title missing, search for every reference
 
-    def augmented(key: str, oid: str, refs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Augment once per distinct input list, so a new file can never reuse an old result."""
-        digest = hashlib.sha256(json.dumps(refs, sort_keys=True).encode()).hexdigest()[:16]
+    def augmented(key: str, oid: str, refs: List[Dict[str, Any]], *, validate: bool) -> List[Dict[str, Any]]:
+        """Resolve once per distinct input list and code version, so a new file can never reuse an old result."""
+        digest = hashlib.sha256((code_version + json.dumps(refs, sort_keys=True)).encode()).hexdigest()[:16]
         path = ref_cache / f"{key}__{digest}.json"
         if path.exists():
             return json.loads(path.read_text(encoding="utf-8"))
-        if augmenter is not None:
-            before = augmenter.failed_lookups
-            refs = augmenter.augment_references(refs, target_titles=target_titles(oid))
-            if augmenter.failed_lookups > before:
-                unfinished.append(key)  # an outage must not be recorded as "no DOI"
-            else:
-                path.write_text(json.dumps(refs), encoding="utf-8")
-        return refs
+        if skip_doi_augment:
+            return refs
+        before = production.failed_lookups
+        rows = production.validate_dois(refs) if validate else refs
+        rows = production.augment(rows, target_titles=target_titles(oid))
+        if production.failed_lookups > before:
+            unfinished.append(key)  # an outage must not be recorded as "no DOI"
+        else:
+            path.write_text(json.dumps(rows), encoding="utf-8")
+        return rows
 
     def from_tei(oid: str, pdf_id: str) -> Tuple[List[Dict[str, Any]], str]:
         """References and, if there are none, the step that failed."""
@@ -791,8 +766,8 @@ def stage_extract(
             return [], f"grobid_{res.get('status', 'not_run')}"
         if res.get("pdf_sha256") and res["pdf_sha256"] != entry.get("pdf_sha256"):
             return [], "grobid_stale"
-        refs = parse_tei_references_xml(tei)
-        return (augmented(pdf_id, oid, refs), "") if refs else ([], "grobid_no_references")
+        refs = production.parse_tei(tei)
+        return (augmented(pdf_id, oid, refs, validate=True), "") if refs else ([], "grobid_no_references")
 
     def from_crossref(oid: str, doi: str) -> List[Dict[str, Any]]:
         st, data, _ = _get_json_with_retry(session, f"{CROSSREF_API_BASE}/{quote(doi, safe='/')}")
@@ -810,7 +785,7 @@ def stage_extract(
             }
             for i, r in enumerate(deposited, start=1)
         ]
-        return augmented(f"{oid}__crossref", oid, refs) if refs else []
+        return augmented(f"{oid}__crossref", oid, refs, validate=False) if refs else []
 
     doc_rows: List[Dict[str, Any]] = []
     ref_rows: List[Dict[str, Any]] = []
@@ -840,7 +815,8 @@ def stage_extract(
                 if refs and not complete(refs):
                     grobid_problem = f"incomplete_grobid_list_{len(refs)}"
                 if not grobid_problem:
-                    method = "vor_pdf_grobid"
+                    manuscript = fetch_log.get(pdf_id, {}).get("version_check") == "accepted_manuscript"
+                    method = "accepted_manuscript_grobid" if manuscript else "vor_pdf_grobid"
                 else:
                     pdf_id, refs = "", from_crossref(oid, plan.vor_doi)
                     method = "crossref_reference_deposit" if complete(refs) else "inaccessible"
@@ -880,8 +856,7 @@ def stage_extract(
             if idx % 10 == 0 or idx == len(eligible_rows):
                 print(f"  [extract] {idx}/{len(eligible_rows)} (references so far: {len(ref_rows)})", flush=True)
     finally:
-        if augmenter is not None:
-            augmenter.close()
+        production.close()
     if unfinished:
         raise SystemExit(f"DOI lookups failed for {len(unfinished)} documents ({', '.join(unfinished[:5])} ...); "
                          "nothing written. Rerun --stage extract; finished lookups are kept")

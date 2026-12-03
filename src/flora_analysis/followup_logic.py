@@ -18,6 +18,7 @@ VALID_FOLLOWUP_STATUSES = {
     "retrieval_or_parse_failed",
     "metadata_check_failed",
     "excluded_postprint",
+    "excluded_published_before_treatment",
     "excluded_withdrawn",
 }
 
@@ -83,6 +84,7 @@ def classify_followup_document(
     baseline_osf_id: str,
     baseline_date_created: str,
     baseline_file_sha256: str,
+    assigned_at: str,
     cutoff_utc: dt.datetime,
     osf_check_ok: bool,
     osf_whole_preprint_withdrawn: bool,
@@ -101,6 +103,7 @@ def classify_followup_document(
     baseline_dt = parse_iso_datetime(baseline_date_created)
     baseline_day = baseline_dt.date() if baseline_dt else None
     cutoff_day = cutoff_utc.date()
+    assigned_dt = parse_iso_datetime(assigned_at)
 
     # 1. Check confirmed Version of Record chronology (Decision 5a: earliest public/online date)
     vor_doi = normalize_doi(confirmed_vor_doi)
@@ -119,6 +122,18 @@ def classify_followup_document(
                     f"VoR earliest public date ({vor_day.isoformat()}) precedes baseline OSF "
                     f"creation date ({baseline_day.isoformat()})"
                 ),
+            )
+
+        # Published by the time of allocation: the reference list could no longer change (criterion 3 of §5.1).
+        # Allocation is used because it exists in both arms; emails followed within days.
+        if assigned_dt is not None and vor_day <= assigned_dt.date():
+            return FollowupDecision(
+                followup_status="excluded_published_before_treatment",
+                selected_source="none",
+                selected_osf_id="",
+                selected_doi=vor_doi,
+                selected_public_date=vor_day.isoformat(),
+                selection_reason=f"VoR public on {vor_day.isoformat()}, allocation on {assigned_dt.date().isoformat()}",
             )
 
     # 2. Check OSF version history and withdrawal status (Decision 5b)

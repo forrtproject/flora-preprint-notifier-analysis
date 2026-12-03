@@ -38,6 +38,7 @@ def test_postprint_excluded_when_online_first_precedes_baseline():
         baseline_osf_id="abc12_v1",
         baseline_date_created="2026-04-10T12:00:00Z",
         baseline_file_sha256="",
+        assigned_at="",
         cutoff_utc=CUTOFF,
         osf_check_ok=True,
         osf_whole_preprint_withdrawn=False,
@@ -55,6 +56,7 @@ def test_withdrawn_baseline_with_newer_public_sibling_is_included():
         baseline_osf_id="abc12_v1",
         baseline_date_created="2026-04-10T12:00:00Z",
         baseline_file_sha256="",
+        assigned_at="",
         cutoff_utc=CUTOFF,
         osf_check_ok=True,
         osf_whole_preprint_withdrawn=False,
@@ -74,6 +76,7 @@ def test_whole_preprint_withdrawn_is_excluded():
         baseline_osf_id="abc12_v1",
         baseline_date_created="2026-04-10T12:00:00Z",
         baseline_file_sha256="",
+        assigned_at="",
         cutoff_utc=CUTOFF,
         osf_check_ok=True,
         osf_whole_preprint_withdrawn=True,
@@ -88,6 +91,7 @@ def test_vor_published_after_cutoff_is_ignored_and_falls_back_to_eligible_osf_ve
         baseline_osf_id="abc12_v1",
         baseline_date_created="2026-04-10T12:00:00Z",
         baseline_file_sha256="",
+        assigned_at="",
         cutoff_utc=CUTOFF,
         osf_check_ok=True,
         osf_whole_preprint_withdrawn=False,
@@ -110,6 +114,7 @@ def test_inaccessible_vor_stays_na_and_tracks_updated_preprint_fallback():
         baseline_osf_id="abc12_v1",
         baseline_date_created="2026-04-10T12:00:00Z",
         baseline_file_sha256="",
+        assigned_at="",
         cutoff_utc=CUTOFF,
         osf_check_ok=True,
         osf_whole_preprint_withdrawn=False,
@@ -131,6 +136,7 @@ def test_failed_checks_never_collapse_to_confirmed_unchanged():
         baseline_osf_id="abc12_v1",
         baseline_date_created="2026-04-10T12:00:00Z",
         baseline_file_sha256="",
+        assigned_at="",
         cutoff_utc=CUTOFF,
         osf_check_ok=False,
         osf_whole_preprint_withdrawn=False,
@@ -143,6 +149,7 @@ def test_failed_checks_never_collapse_to_confirmed_unchanged():
         baseline_osf_id="abc12_v1",
         baseline_date_created="2026-04-10T12:00:00Z",
         baseline_file_sha256="",
+        assigned_at="",
         cutoff_utc=CUTOFF,
         osf_check_ok=True,
         osf_whole_preprint_withdrawn=False,
@@ -155,6 +162,7 @@ def test_failed_checks_never_collapse_to_confirmed_unchanged():
         baseline_osf_id="abc12_v1",
         baseline_date_created="2026-04-10T12:00:00Z",
         baseline_file_sha256="",
+        assigned_at="",
         cutoff_utc=CUTOFF,
         osf_check_ok=True,
         osf_whole_preprint_withdrawn=False,
@@ -173,6 +181,7 @@ def test_confirmed_unchanged_and_drop_guards():
         baseline_osf_id="abc12_v1",
         baseline_date_created="2026-04-10T12:00:00Z",
         baseline_file_sha256="sha1",
+        assigned_at="",
         cutoff_utc=CUTOFF,
         osf_check_ok=True,
         osf_whole_preprint_withdrawn=False,
@@ -193,3 +202,19 @@ def test_confirmed_unchanged_and_drop_guards():
     )
     assert hit is True
     assert score >= 82.0
+
+
+def _published(day, assigned="2026-05-07T07:55:44"):
+    return classify_followup_document(
+        baseline_osf_id="abc12_v1", baseline_date_created="2025-12-02T10:00:00Z", baseline_file_sha256="", assigned_at=assigned,
+        cutoff_utc=CUTOFF, osf_check_ok=True, osf_whole_preprint_withdrawn=False,
+        osf_versions=[{"osf_id": "abc12_v1", "date_created": "2025-12-02T10:00:00Z"}],
+        crossref_check_ok=True, confirmed_vor_doi="10.1000/x", confirmed_vor_earliest_date=day, vor_parse_ok=True,
+    ).followup_status
+
+
+def test_papers_published_by_allocation_are_excluded():
+    assert _published("2026-04-01") == "excluded_published_before_treatment"
+    assert _published("2026-05-07") == "excluded_published_before_treatment"
+    assert _published("2026-05-08") == "version_of_record"
+    assert _published("2025-12-01") == "excluded_postprint"

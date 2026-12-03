@@ -17,11 +17,13 @@
     "exclude_self_replication_only_both_arms": true,
     "deduplicate_base_osf_id": true,
     "postprint_date_rule": "earliest_public_online_date",
+    "exclude_published_on_or_before_allocation_both_arms": true,
     "withdrawn_baseline_with_public_sibling": "include_latest_public_sibling",
     "vor_inaccessible_primary": "missing_na",
     "vor_inaccessible_sensitivity": "updated_preprint_fallback",
     "vor_reference_source_order": [
       "published_pdf_grobid",
+      "accepted_manuscript_grobid",
       "crossref_reference_deposit"
     ],
     "vor_reference_source_sensitivity": "exclude_crossref_reference_deposit",

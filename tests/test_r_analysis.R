@@ -99,14 +99,14 @@ pairs_by_osf <- split(pairs_elig, pairs_elig$osf_id)
 n_elig <- nrow(elig)
 statuses <- sample(
   c("confirmed_unchanged", "updated_preprint", "version_of_record",
-    "vor_inaccessible", "retrieval_or_parse_failed", "excluded_postprint", "excluded_withdrawn"),
+    "vor_inaccessible", "retrieval_or_parse_failed", "excluded_postprint", "excluded_published_before_treatment", "excluded_withdrawn"),
   n_elig,
   replace = TRUE,
-  prob = c(0.55, 0.22, 0.16, 0.025, 0.015, 0.02, 0.01)
+  prob = c(0.55, 0.22, 0.16, 0.025, 0.015, 0.01, 0.01, 0.01)
 )
 # Guarantee at least 2 of every edge case
-statuses[1:14] <- rep(c("vor_inaccessible", "retrieval_or_parse_failed", "excluded_postprint",
-                        "excluded_withdrawn", "version_of_record", "updated_preprint", "confirmed_unchanged"), each = 2)
+statuses[1:16] <- rep(c("vor_inaccessible", "retrieval_or_parse_failed", "excluded_postprint",
+                        "excluded_published_before_treatment", "excluded_withdrawn", "version_of_record", "updated_preprint", "confirmed_unchanged"), each = 2)
 
 doc_rows <- list()
 fu_ref_rows <- list()

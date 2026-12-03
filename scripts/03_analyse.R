@@ -82,7 +82,7 @@ derive_outcomes <- function(cohort_elig, baseline_pairs, followup_docs, followup
   valid_statuses <- c(
     "version_of_record", "updated_preprint", "confirmed_unchanged",
     "vor_inaccessible", "retrieval_or_parse_failed", "metadata_check_failed",
-    "excluded_postprint", "excluded_withdrawn"
+    "excluded_postprint", "excluded_published_before_treatment", "excluded_withdrawn"
   )
 
   # --- Pre-lock validation gate 1: unique base_osf_id & cluster arm stability ---
@@ -209,13 +209,13 @@ derive_outcomes <- function(cohort_elig, baseline_pairs, followup_docs, followup
       parsed_primary = followup_status %in% c("version_of_record", "updated_preprint") & bib_ok,
       # Primary per-original indicators (failed retrieval/parse -> strictly NA!)
       replication_added = case_when(
-        followup_status %in% c("excluded_postprint", "excluded_withdrawn") ~ NA,
+        followup_status %in% c("excluded_postprint", "excluded_published_before_treatment", "excluded_withdrawn") ~ NA,
         followup_status == "confirmed_unchanged" ~ FALSE,
         parsed_primary ~ any_rep_cited_primary,
         TRUE ~ NA
       ),
       original_dropped = case_when(
-        followup_status %in% c("excluded_postprint", "excluded_withdrawn") ~ NA,
+        followup_status %in% c("excluded_postprint", "excluded_published_before_treatment", "excluded_withdrawn") ~ NA,
         followup_status == "confirmed_unchanged" ~ FALSE,
         !parsed_primary ~ NA,
         orig_present_primary ~ FALSE,
@@ -289,7 +289,7 @@ derive_outcomes <- function(cohort_elig, baseline_pairs, followup_docs, followup
     left_join(preprint_outcomes, by = "osf_id", relationship = "one-to-one") |>
     mutate(
       treatment = as.integer(tolower(arm) == "treatment"),
-      post_allocation_followup_excluded = followup_status %in% c("excluded_postprint", "excluded_withdrawn"),
+      post_allocation_followup_excluded = followup_status %in% c("excluded_postprint", "excluded_published_before_treatment", "excluded_withdrawn"),
       outcome_missing = !post_allocation_followup_excluded & is.na(improved),
       has_failed_replication = as_bool(has_failed_replication),
       has_multiple_targets = as.integer(baseline_target_count) > 1L,
@@ -688,8 +688,8 @@ build_consort_table <- function(cohort_all, analysis_df, screening_ledger = NULL
   add_row("Delivery", "Archive-verified notification email sent", sent_t, sent_t, 0L)
   add_row("Delivery", "Operational non-delivery (retained in treatment ITT)", notsent_t, notsent_t, 0L)
 
-  # Follow-up exclusions (postprints & whole-preprint withdrawals)
-  for (st in c("excluded_postprint", "excluded_withdrawn")) {
+  # Follow-up exclusions (postprints, published before treatment & whole-preprint withdrawals)
+  for (st in c("excluded_postprint", "excluded_published_before_treatment", "excluded_withdrawn")) {
     sub <- analysis_df |> filter(followup_status == st)
     add_row("Follow-up exclusion", st, nrow(sub), sum(sub$arm == "treatment"), sum(sub$arm == "control"))
   }
