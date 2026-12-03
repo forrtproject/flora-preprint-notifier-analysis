@@ -12,6 +12,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from rapidfuzz import fuzz
+
+from .vor_matching import norm_title
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -97,8 +100,11 @@ def classify_vor_text(front: str, *, vor_doi: str, journal: str = "") -> str:
     return "unknown"
 
 
-def classify_vor_pdf(path: Path, *, vor_doi: str, journal: str = "") -> str:
-    check = classify_vor_text(pdf_text(path, 1, 2), vor_doi=vor_doi, journal=journal)
+def classify_vor_pdf(path: Path, *, vor_doi: str, title: str, journal: str = "") -> str:
+    front = pdf_text(path, 1, 2)
+    if fuzz.partial_ratio(norm_title(title), norm_title(front)) < 85:
+        return "title_not_found"  # possibly another paper from the same journal
+    check = classify_vor_text(front, vor_doi=vor_doi, journal=journal)
     # Conference abstracts share title and authors with the preprint but are not its published version
     return "short_document" if check == "published" and not pdf_text(path, 4, 4).strip() else check
 
@@ -120,7 +126,7 @@ def download_paper_cmd() -> Optional[Path]:
     return p if p.exists() else None
 
 
-def fetch_vor_candidates(session: requests.Session, *, doi: str, title: str, mailto: str, scratch: Path, budget: Dict[str, int]):
+def fetch_vor_candidates(session: requests.Session, *, doi: str, title: str, mailto: str, scratch: Path, browser: bool):
     """Yield (route, path) for each copy found, best first. The caller checks which one is usable."""
     scratch.mkdir(parents=True, exist_ok=True)
     stem = re.sub(r"[^\w.-]+", "_", doi)
@@ -131,8 +137,7 @@ def fetch_vor_candidates(session: requests.Session, *, doi: str, title: str, mai
                 yield "unpaywall_published", dest
     if cmd := download_paper_cmd():
         args = [str(cmd), "--doi", doi, "--title", title]
-        if budget.get("browser_left", 0) > 0:
-            budget["browser_left"] -= 1
+        if browser:
             args += ["--wait", "120"]  # seconds for a person at a sign-in or bot check
         else:
             args.append("--no-browser")

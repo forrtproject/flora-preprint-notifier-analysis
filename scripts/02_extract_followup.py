@@ -600,7 +600,7 @@ def plan_document(row: Mapping[str, str], out_dir: Path, cutoff_utc: dt.datetime
     )
 
 
-FETCH_FIELDS = ["pdf_id", "osf_id", "kind", "doi", "status", "route", "version_check", "pdf_sha256", "error", "checked_at_utc"]
+FETCH_FIELDS = ["pdf_id", "osf_id", "kind", "doi", "status", "route", "version_check", "pdf_sha256", "error", "browser_tried", "checked_at_utc"]
 VOR_PDF_REVIEW_FIELDS = [
     "osf_id", "doi", "journal", "route", "version_check", "pdf_sha256", "file", "first_lines",
     "reviewer_decision",  # accept | reject
@@ -680,15 +680,21 @@ def stage_fetch(
             (pdfs / f"{pdf_id}.pdf").unlink(missing_ok=True)
             (work / "tei" / f"{pdf_id}.tei.xml").unlink(missing_ok=True)
 
+        tried = prev.get("browser_tried", "") if prev.get("doi") == plan.vor_doi else ""
+        if state["browser_left"] > 0 and not tried and not manual_pdf:
+            state["browser_left"] -= 1  # failed papers must not use up the next run's allowance
+            use_browser, tried = True, "yes"
+        else:
+            use_browser = False
         found = [("manual_pdf", manual_pdf)] if manual_pdf else fulltext.fetch_vor_candidates(
-            session, doi=plan.vor_doi, title=plan.vor_title, mailto=mailto, scratch=work / "scratch", budget=state)
+            session, doi=plan.vor_doi, title=plan.vor_title, mailto=mailto, scratch=work / "scratch", browser=use_browser)
         seen: List[str] = []
         for route, path in found:
             digest = fulltext.sha256(path)
-            check = fulltext.classify_vor_pdf(path, vor_doi=plan.vor_doi, journal=plan.vor_journal)
+            check = fulltext.classify_vor_pdf(path, vor_doi=plan.vor_doi, title=plan.vor_title, journal=plan.vor_journal)
             decision = str(reviews.get((oid, digest), {}).get("reviewer_decision") or "").strip().lower()
             if decision == "accept" or (check == "published" and decision != "reject"):
-                record(pdf_id, oid, "vor", "ok", doi=plan.vor_doi, route=route,
+                record(pdf_id, oid, "vor", "ok", doi=plan.vor_doi, route=route, browser_tried=tried,
                        version_check="reviewer_accepted" if decision == "accept" else check, pdf_sha256=install(path, pdf_id))
                 return True
             seen.append(f"{route}:{check}")
@@ -701,7 +707,7 @@ def stage_fetch(
                     "first_lines": " ".join(fulltext.pdf_text(path, 1, 1).split())[:300],
                     "reviewer_decision": "", "reviewer_notes": "",
                 }
-        record(pdf_id, oid, "vor", "not_published_version" if seen else "not_found", doi=plan.vor_doi,
+        record(pdf_id, oid, "vor", "not_published_version" if seen else "not_found", doi=plan.vor_doi, browser_tried=tried,
                error="; ".join(seen), version_check=seen[-1].split(":")[1] if seen else "")
         return False
 
