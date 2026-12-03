@@ -221,7 +221,8 @@ class ProductionReferences:
             self.to_db.write_extraction("local", {}, list(refs), raise_on_error=True)
         finally:
             self.to_db.PreprintsRepo = real
-        return rows
+        # The placeholder ID must never reach the output, where it would detach references from their paper
+        return [{k: v for k, v in r.items() if k not in {"osf_id", "updated_at"}} for r in rows]
 
     def augment(self, rows: Sequence[Dict[str, Any]], *, target_titles: Optional[Sequence[str]] = None,
                 workers: int = 6) -> List[Dict[str, Any]]:

@@ -37,6 +37,7 @@ def test_dois_are_validated_without_a_database(prod, monkeypatch):
     rows = prod.validate_dois([{"ref_id": "b1", "title": "T", "doi": "10.1037/wrong123",
                                 "raw_citation": "Doe (2020). T. https://doi.org/10.1037/right123", "year": "2020"}])
     assert [(r["doi"], r["doi_source"], r["year"]) for r in rows] == [("10.1037/right123", "tei_raw", 2020)]
+    assert "osf_id" not in rows[0]
     assert all("doi.org/api/handles" in u for u in asked)
 
 

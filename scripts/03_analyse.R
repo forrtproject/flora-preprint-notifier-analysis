@@ -122,6 +122,17 @@ derive_outcomes <- function(cohort_elig, baseline_pairs, followup_docs, followup
     stop("VALIDATION FAILED: ", nrow(selected_dates), " follow-up documents have selected_public_date after cutoff ", cutoff_date)
   }
 
+  # --- Pre-lock validation gate 3b: every reference belongs to a document, and every parsed document has references ---
+  # (otherwise all its originals would count as dropped)
+  orphan_refs <- setdiff(followup_refs$osf_id, followup_docs$osf_id)
+  parsed_docs <- fu_joined |>
+    filter(followup_status %in% c("version_of_record", "updated_preprint"), as_bool(bibliography_complete))
+  empty_docs <- setdiff(parsed_docs$osf_id, followup_refs$osf_id)
+  if (length(orphan_refs) > 0 || length(empty_docs) > 0) {
+    stop("VALIDATION FAILED: ", length(orphan_refs), " reference osf_id(s) without a document; ",
+         length(empty_docs), " parsed document(s) without references.")
+  }
+
   # Index follow-up DOIs by osf_id
   fu_doi_map <- followup_refs |>
     mutate(doi_norm = norm_doi(doi)) |>

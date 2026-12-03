@@ -851,8 +851,8 @@ def stage_extract(
                 fallback_ref_count=len(fb_refs), selection_reason=final.selection_reason,
             )
             doc_rows.append(doc)
-            ref_rows += [{"osf_id": oid, "base_osf_id": row["base_osf_id"], "phase": "followup", **r} for r in refs]
-            fallback_rows += [{"osf_id": oid, "base_osf_id": row["base_osf_id"], "phase": "followup_fallback", **r} for r in fb_refs]
+            ref_rows += [{**r, "osf_id": oid, "base_osf_id": row["base_osf_id"], "phase": "followup"} for r in refs]
+            fallback_rows += [{**r, "osf_id": oid, "base_osf_id": row["base_osf_id"], "phase": "followup_fallback"} for r in fb_refs]
             if idx % 10 == 0 or idx == len(eligible_rows):
                 print(f"  [extract] {idx}/{len(eligible_rows)} (references so far: {len(ref_rows)})", flush=True)
     finally:
@@ -890,6 +890,10 @@ def stage_build_drop_review(*, baseline_dir: Path, out_dir: Path) -> None:
     fu_refs_by_osf: Dict[str, List[Mapping[str, str]]] = {}
     for r in fu_refs:
         fu_refs_by_osf.setdefault(r["osf_id"], []).append(r)
+
+    for d in docs:
+        if int(d.get("followup_ref_count") or 0) != len(fu_refs_by_osf.get(d["osf_id"], [])):
+            raise SystemExit(f"{d['osf_id']}: followup_references.csv does not match followup_documents.csv")
 
     parsed_osfs = {
         d["osf_id"]

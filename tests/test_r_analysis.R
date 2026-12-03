@@ -158,6 +158,7 @@ for (i in seq_len(n_elig)) {
   )
 
   if (st %in% c("version_of_record", "updated_preprint")) {
+    fu_ref_rows[[length(fu_ref_rows) + 1L]] <- tibble(osf_id = oid, base_osf_id = r$base_osf_id, phase = "followup", ref_id = "other", doi = "10.9999/other")
     # True treatment effect: ~+12 pp among updated documents
     linpred <- -1.2 + ifelse(is_tr, 0.85, 0.0) + u_cluster[[r$cluster_id]]
     prob_add_rep <- plogis(linpred)
@@ -240,6 +241,11 @@ bad_docs$selected_public_date[which(bad_docs$followup_status == "version_of_reco
 readr::write_csv(bad_docs, file.path(fu_dir, "followup_documents.csv"))
 bad_status <- system(cmd, ignore.stdout = TRUE, ignore.stderr = TRUE)
 stopifnot(bad_status != 0L)
+
+# Verify pre-lock validation rejects references detached from their papers
+readr::write_csv(bind_rows(doc_rows), file.path(fu_dir, "followup_documents.csv"))
+readr::write_csv(bind_rows(fu_ref_rows) |> mutate(osf_id = "local"), file.path(fu_dir, "followup_references.csv"))
+stopifnot(system(cmd, ignore.stdout = TRUE, ignore.stderr = TRUE) != 0L)
 
 cat(sprintf(
   "[test_r_analysis] ALL CHECKS PASSED (N=%d, clusters=%d, synthetic RD=%.2f pp [%.2f, %.2f], CR2 vs HC1 SE ratio=%.3f)\n",
